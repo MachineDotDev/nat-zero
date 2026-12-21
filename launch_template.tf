@@ -10,7 +10,7 @@ locals {
 resource "aws_launch_template" "nat_launch_template" {
   count         = length(var.availability_zones)
   name          = "${var.name}-${var.availability_zones[count.index]}-launch-template"
-  instance_type = var.instance_type
+  instance_type = lookup(var.instance_type_by_az, var.availability_zones[count.index], var.instance_type)
   image_id      = local.effective_ami_id
 
   iam_instance_profile {

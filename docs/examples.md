@@ -90,6 +90,26 @@ module "nat_zero" {
 }
 ```
 
+## Per-AZ Instance Types
+
+When a preferred instance family isn't offered in every availability zone, or when AZs carry different traffic levels, override `instance_type` for specific AZs with `instance_type_by_az`. Any AZ not listed uses `instance_type`:
+
+```hcl
+module "nat_zero" {
+  source = "github.com/MachineDotDev/nat-zero"
+
+  # ... required variables ...
+
+  availability_zones = ["eu-south-2a", "eu-south-2b", "eu-south-2c"]
+  instance_type      = "c8gn.medium"
+
+  # c8gn is unavailable in eu-south-2c; keep that AZ on c7g.medium
+  instance_type_by_az = {
+    "eu-south-2c" = "c7g.medium"
+  }
+}
+```
+
 ## Custom AMI
 
 To use your own NAT Zero-compatible AMI instead of the default public nat-zero AMI:
