@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.0](https://github.com/MachineDotDev/nat-zero/compare/v0.6.0...v0.7.0) (2026-12-21)
+
+
+### Features
+
+* instance_type_by_az for per-AZ NAT instance types ([#84](https://github.com/MachineDotDev/nat-zero/issues/84)) ([7c27e33](https://github.com/MachineDotDev/nat-zero/commit/7c27e33acbe9a0a0ae5a4334914e90f6a118a23d))
+
+
+### Bug Fixes
+
+* bump the go-lambda group across 1 directory with 5 updates ([#74](https://github.com/MachineDotDev/nat-zero/issues/74)) ([6120a99](https://github.com/MachineDotDev/nat-zero/commit/6120a99e716ea70f721e0583da569aab040d7f65))
+
 ## [0.6.0](https://github.com/MachineDotDev/nat-zero/compare/v0.5.5...v0.6.0) (2026-11-22)
 
 
