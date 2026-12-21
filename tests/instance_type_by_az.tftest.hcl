@@ -97,3 +97,31 @@ run "rejects_unknown_az_in_instance_type_by_az" {
     var.instance_type_by_az,
   ]
 }
+
+run "rejects_null_override_value" {
+  command = plan
+
+  variables {
+    instance_type_by_az = {
+      "eu-south-2c" = null
+    }
+  }
+
+  expect_failures = [
+    var.instance_type_by_az,
+  ]
+}
+
+run "rejects_empty_override_value" {
+  command = plan
+
+  variables {
+    instance_type_by_az = {
+      "eu-south-2c" = "   "
+    }
+  }
+
+  expect_failures = [
+    var.instance_type_by_az,
+  ]
+}
