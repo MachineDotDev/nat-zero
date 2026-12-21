@@ -56,6 +56,23 @@ variable "instance_type" {
   description = "Instance type for the NAT instance"
 }
 
+variable "instance_type_by_az" {
+  type        = map(string)
+  default     = {}
+  nullable    = false
+  description = "Per-AZ instance type overrides, e.g. { \"eu-south-2c\" = \"c7g.medium\" }. AZs not listed use instance_type."
+
+  validation {
+    condition     = alltrue([for az in keys(var.instance_type_by_az) : contains(var.availability_zones, az)])
+    error_message = "Every key in instance_type_by_az must also be in availability_zones."
+  }
+
+  validation {
+    condition     = alltrue([for v in values(var.instance_type_by_az) : v != null ? trimspace(v) != "" : false])
+    error_message = "Every value in instance_type_by_az must be a non-empty instance type string."
+  }
+}
+
 variable "market_type" {
   type        = string
   default     = "on-demand"

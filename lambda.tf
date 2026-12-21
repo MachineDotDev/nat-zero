@@ -101,7 +101,7 @@ resource "aws_lambda_function" "nat_zero" {
       IGNORE_TAG_VALUE = var.ignore_tag_value
       ALWAYS_ON_AZS    = join(",", var.always_on_azs)
       TARGET_VPC_ID    = var.vpc_id
-      CONFIG_VERSION = sha256(join(",", [
+      CONFIG_VERSION = sha256(join(",", compact([
         coalesce(local.effective_ami_id, "missing"),
         var.instance_type,
         var.market_type,
@@ -109,7 +109,8 @@ resource "aws_lambda_function" "nat_zero" {
         tostring(var.block_device_iops),
         tostring(var.block_device_throughput),
         tostring(var.encrypt_root_volume),
-      ]))
+        length(var.instance_type_by_az) > 0 ? jsonencode(var.instance_type_by_az) : null,
+      ])))
     }
   }
 

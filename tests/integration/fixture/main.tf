@@ -66,6 +66,11 @@ variable "nat_instance_type" {
   default = "t4g.nano"
 }
 
+variable "nat_instance_type_by_az" {
+  type    = map(string)
+  default = {}
+}
+
 variable "encrypt_root_volume" {
   type    = bool
   default = true
@@ -94,6 +99,7 @@ module "nat_zero" {
   private_subnets_cidr_blocks = [aws_subnet.private.cidr_block]
 
   instance_type       = var.nat_instance_type
+  instance_type_by_az = var.nat_instance_type_by_az
   market_type         = "on-demand"
   encrypt_root_volume = var.encrypt_root_volume
 
