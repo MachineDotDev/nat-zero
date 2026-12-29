@@ -17,6 +17,10 @@ on:
         required: false
         default: true
         type: boolean
+      nat_instance_type:
+        description: Optional NAT instance type override for the integration gate (defaults to c8gn.medium)
+        required: false
+        type: string
   workflow_call:
     inputs:
       build_subnet_id:
@@ -29,6 +33,9 @@ on:
         required: false
         default: true
         type: boolean
+      nat_instance_type:
+        required: false
+        type: string
 
 concurrency:
   group: nat-zero-ami
@@ -188,6 +195,7 @@ jobs:
     with:
       nat_ami_id: ${{ vars.NAT_ZERO_TEST_AMI_ID }}
       updated_nat_ami_id: ${{ needs.build-and-copy.outputs.test_ami_id }}
+      nat_instance_type: ${{ inputs.nat_instance_type }}
 
   publish-public:
     needs:

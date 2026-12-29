@@ -1,16 +1,66 @@
 #!/bin/sh
 set -eu
 
-NAT_PUBLIC_IFACE="${NAT_PUBLIC_IFACE:-ens5}"
-NAT_PRIVATE_IFACE="${NAT_PRIVATE_IFACE:-ens6}"
+# Resolve a primary kernel interface name from candidate names or altnames.
+# AL2023's amazon-ec2-net-utils sets deterministic altnames by EC2 device index
+# (device-number-0.0 / device-number-0 for public ENI, device-number-1.0 /
+# device-number-1 for private ENI). Local netlink resolution takes ~1ms with no
+# IMDS or AWS API calls and works across Nitro generations (e.g. t4g ens5/ens6,
+# c8gn ens34/ens35).
+resolve_iface_once() {
+  for cand in "$@"; do
+    if line=$(ip -o link show dev "$cand" 2>/dev/null); then
+      name=${line#*: }
+      name=${name%%:*}
+      name=${name%%@*}
+      if [ -n "$name" ]; then
+        printf '%s\n' "$name"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
 
-if ! ip link show "$NAT_PUBLIC_IFACE" > /dev/null 2>&1; then
-  echo "Missing expected public interface: $NAT_PUBLIC_IFACE" >&2
+# Succeeds on attempt 1 (~1ms) in the normal case; retries briefly only if
+# ec2net is still finishing altname setup for a secondary ENI.
+resolve_iface() {
+  attempt=0
+  while [ "$attempt" -lt 25 ]; do
+    if name=$(resolve_iface_once "$@"); then
+      printf '%s\n' "$name"
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.2
+  done
+  return 1
+}
+
+if [ -n "${NAT_PUBLIC_IFACE:-}" ]; then
+  if ! resolved=$(resolve_iface "$NAT_PUBLIC_IFACE"); then
+    echo "Missing expected public interface: $NAT_PUBLIC_IFACE" >&2
+    exit 1
+  fi
+  NAT_PUBLIC_IFACE="$resolved"
+elif ! NAT_PUBLIC_IFACE=$(resolve_iface device-number-0.0 device-number-0 ens5); then
+  echo "Missing expected public interface (tried: device-number-0.0 device-number-0 ens5)" >&2
   exit 1
 fi
 
-if ! ip link show "$NAT_PRIVATE_IFACE" > /dev/null 2>&1; then
-  echo "Missing expected private interface: $NAT_PRIVATE_IFACE" >&2
+if [ -n "${NAT_PRIVATE_IFACE:-}" ]; then
+  if ! resolved=$(resolve_iface "$NAT_PRIVATE_IFACE"); then
+    echo "Missing expected private interface: $NAT_PRIVATE_IFACE" >&2
+    exit 1
+  fi
+  NAT_PRIVATE_IFACE="$resolved"
+elif ! NAT_PRIVATE_IFACE=$(resolve_iface device-number-1.0 device-number-1 ens6); then
+  echo "Missing expected private interface (tried: device-number-1.0 device-number-1 ens6)" >&2
+  exit 1
+fi
+
+if [ "$NAT_PUBLIC_IFACE" = "$NAT_PRIVATE_IFACE" ]; then
+  echo "Public and private interfaces resolved to the same device: $NAT_PUBLIC_IFACE" >&2
   exit 1
 fi
 
@@ -41,3 +91,4 @@ COMMIT
 EOF_IPTABLES
 
 iptables-restore < /etc/sysconfig/iptables
+echo "Configured SNAT: public=$NAT_PUBLIC_IFACE private=$NAT_PRIVATE_IFACE"

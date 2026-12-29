@@ -34,7 +34,7 @@ variable "ami_regions" {
 source "amazon-ebs" "nat_zero" {
   ami_name      = "${var.ami_name_prefix}-${formatdate("YYYYMMDD-hhmmss", timestamp())}"
   ami_regions   = var.ami_regions
-  instance_type = "t4g.nano"
+  instance_type = "t4g.small"
   region        = var.region
   max_retries   = 50
   subnet_id     = var.subnet_id

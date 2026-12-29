@@ -6,7 +6,7 @@ This directory contains the Packer build for the nat-zero AMI.
 
 - Architecture: `arm64`
 - Base image: Amazon Linux 2023 minimal
-- Runtime model: deterministic dual ENI (`ens5` public, `ens6` private)
+- Runtime model: deterministic dual ENI (device index `0` public, device index `1` private — resolved locally via AL2023 `device-number-0.0`/`device-number-0` and `device-number-1.0`/`device-number-1` altnames, with `ens5`/`ens6` fallback)
 
 ## Runtime Design Constraints
 

@@ -117,6 +117,11 @@ func TestNatZero(t *testing.T) {
 
 	initialNatAMI := strings.TrimSpace(os.Getenv("NAT_ZERO_TEST_NAT_AMI_ID"))
 	updatedNatAMI := strings.TrimSpace(os.Getenv("NAT_ZERO_TEST_UPDATED_NAT_AMI_ID"))
+	natInstanceType := strings.TrimSpace(os.Getenv("NAT_ZERO_TEST_NAT_INSTANCE_TYPE"))
+	expectedInstanceType := "c8gn.medium"
+	if tfVarInstanceType := strings.TrimSpace(os.Getenv("TF_VAR_nat_instance_type")); tfVarInstanceType != "" {
+		expectedInstanceType = tfVarInstanceType
+	}
 	tfVars := map[string]interface{}{
 		"name": moduleName,
 	}
@@ -127,6 +132,11 @@ func TestNatZero(t *testing.T) {
 	}
 	if updatedNatAMI != "" {
 		t.Logf("Updated NAT AMI target: %s", updatedNatAMI)
+	}
+	if natInstanceType != "" {
+		tfVars["nat_instance_type"] = natInstanceType
+		expectedInstanceType = natInstanceType
+		t.Logf("NAT instance type override: %s", natInstanceType)
 	}
 
 	opts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
@@ -217,6 +227,8 @@ func TestNatZero(t *testing.T) {
 
 		natEIP := natPublicIP(natInstance)
 		require.NotEmpty(t, natEIP, "NAT should have a public IP")
+		assert.Equal(t, expectedInstanceType, aws.StringValue(natInstance.InstanceType),
+			"NAT instance type should match configured nat_instance_type")
 
 		// Validate NAT tags.
 		hasScalingTag := false
@@ -405,6 +417,7 @@ func TestNatZero(t *testing.T) {
 
 		require.NotEqual(t, oldNatID, aws.StringValue(replacementNat.InstanceId), "replacement NAT should be a new instance")
 		require.Equal(t, updatedNatAMI, aws.StringValue(replacementNat.ImageId), "replacement NAT should use updated AMI")
+		require.Equal(t, expectedInstanceType, aws.StringValue(replacementNat.InstanceType), "replacement NAT should use configured nat_instance_type")
 
 		replacementEIP := natPublicIP(replacementNat)
 		require.NotEmpty(t, replacementEIP, "replacement NAT should have a public IP")

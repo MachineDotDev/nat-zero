@@ -144,8 +144,8 @@ Each NAT instance uses two ENIs to separate public and private traffic:
   ┌──────────────┐   ┌──────────────────┐   ┌──────────────────┐
   │ Route Table   │   │                  │   │                  │
   │ 0.0.0.0/0 ───┼──→│ Private ENI      │   │ Public ENI       │
-  │              │   │ (ens6)           │   │ (ens5) + EIP     │──→ IGW
-  │              │   │     ↓ iptables ──┼──→│                  │
+  │              │   │ (device index 1) │   │ (device index 0) │──→ IGW
+  │              │   │     ↓ iptables ──┼──→│  + EIP           │
   │              │   │   MASQUERADE     │   │ src_dst_check=off│
   └──────────────┘   └──────────────────┘   └──────────────────┘
 ```

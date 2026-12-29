@@ -63,7 +63,7 @@ resource "aws_route_table_association" "private" {
 
 variable "nat_instance_type" {
   type    = string
-  default = "t4g.nano"
+  default = "c8gn.medium"
 }
 
 variable "nat_instance_type_by_az" {
