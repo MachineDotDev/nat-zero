@@ -130,3 +130,7 @@ output "nat_security_group_ids" {
 output "encrypt_root_volume" {
   value = var.encrypt_root_volume
 }
+
+output "nat_instance_type" {
+  value = lookup(var.nat_instance_type_by_az, data.aws_subnet.public.availability_zone, var.nat_instance_type)
+}

@@ -118,10 +118,6 @@ func TestNatZero(t *testing.T) {
 	initialNatAMI := strings.TrimSpace(os.Getenv("NAT_ZERO_TEST_NAT_AMI_ID"))
 	updatedNatAMI := strings.TrimSpace(os.Getenv("NAT_ZERO_TEST_UPDATED_NAT_AMI_ID"))
 	natInstanceType := strings.TrimSpace(os.Getenv("NAT_ZERO_TEST_NAT_INSTANCE_TYPE"))
-	expectedInstanceType := "c8gn.medium"
-	if tfVarInstanceType := strings.TrimSpace(os.Getenv("TF_VAR_nat_instance_type")); tfVarInstanceType != "" {
-		expectedInstanceType = tfVarInstanceType
-	}
 	tfVars := map[string]interface{}{
 		"name": moduleName,
 	}
@@ -135,7 +131,6 @@ func TestNatZero(t *testing.T) {
 	}
 	if natInstanceType != "" {
 		tfVars["nat_instance_type"] = natInstanceType
-		expectedInstanceType = natInstanceType
 		t.Logf("NAT instance type override: %s", natInstanceType)
 	}
 
@@ -157,7 +152,8 @@ func TestNatZero(t *testing.T) {
 	privateSubnet := terraform.Output(t, opts, "private_subnet_id")
 	lambdaName := terraform.Output(t, opts, "lambda_function_name")
 	encryptRootVolume = terraform.Output(t, opts, "encrypt_root_volume")
-	t.Logf("VPC: %s, private subnet: %s, Lambda: %s", vpcID, privateSubnet, lambdaName)
+	expectedInstanceType := terraform.Output(t, opts, "nat_instance_type")
+	t.Logf("VPC: %s, private subnet: %s, Lambda: %s, NAT instance type: %s", vpcID, privateSubnet, lambdaName, expectedInstanceType)
 
 	// Terminate test workload instances before terraform destroy.
 	defer func() {
