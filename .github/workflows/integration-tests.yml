@@ -12,7 +12,7 @@ on:
         required: false
         type: string
       nat_instance_type:
-        description: Optional NAT instance type override for the integration fixture (defaults to c8gn.medium)
+        description: Optional NAT instance type override for the integration fixture (defaults to t4g.nano)
         required: false
         type: string
   workflow_call:
@@ -35,9 +35,6 @@ permissions:
   id-token: write
   contents: read
 
-env:
-  TEST_NAT_AMI_ID: ${{ vars.NAT_ZERO_TEST_AMI_ID }}
-
 jobs:
   integration-test:
     runs-on: ubuntu-latest
@@ -59,20 +56,15 @@ jobs:
           role-to-assume: ${{ secrets.INTEGRATION_ROLE_ARN }}
           aws-region: us-east-1
 
-      - name: Resolve NAT AMI inputs
+      - name: Resolve integration test inputs
         env:
           INPUT_NAT_AMI_ID: ${{ inputs.nat_ami_id }}
           INPUT_UPDATED_NAT_AMI_ID: ${{ inputs.updated_nat_ami_id }}
           INPUT_NAT_INSTANCE_TYPE: ${{ inputs.nat_instance_type }}
         run: |
-          nat_ami_id="${INPUT_NAT_AMI_ID:-$TEST_NAT_AMI_ID}"
-
-          if [ -z "$nat_ami_id" ]; then
-            echo "default integration NAT AMI is not configured" >&2
-            exit 1
+          if [ -n "$INPUT_NAT_AMI_ID" ]; then
+            echo "NAT_ZERO_TEST_NAT_AMI_ID=$INPUT_NAT_AMI_ID" >> "$GITHUB_ENV"
           fi
-
-          echo "NAT_ZERO_TEST_NAT_AMI_ID=$nat_ami_id" >> "$GITHUB_ENV"
 
           if [ -n "$INPUT_UPDATED_NAT_AMI_ID" ]; then
             echo "NAT_ZERO_TEST_UPDATED_NAT_AMI_ID=$INPUT_UPDATED_NAT_AMI_ID" >> "$GITHUB_ENV"

@@ -70,7 +70,6 @@ graph LR
 
 Repo-level variables used by the workflows:
 
-- `NAT_ZERO_TEST_AMI_ID` — default integration test AMI
 - `NAT_ZERO_AMI_BUILD_SUBNET_ID` — Packer builder subnet
 
 Repo-level secrets:
@@ -323,9 +322,9 @@ Full end-to-end test: deploys real AWS infrastructure via Terratest, exercises t
 - **Timeout**: 15 minutes.
 - **Required check name (when run via router)**: `integration / integration-test`.
 - **Optional inputs**:
-  - `nat_ami_id` — force the integration fixture onto a specific NAT AMI. If omitted, the workflow uses `vars.NAT_ZERO_TEST_AMI_ID`.
+  - `nat_ami_id` — force the integration fixture onto a specific NAT AMI. If omitted, the fixture uses the module's promoted default AMI from `variables.tf`.
   - `updated_nat_ami_id` — exercise the AMI replacement path after a second `terraform apply`.
-  - `nat_instance_type` — override the integration fixture NAT instance type (defaults to `c8gn.medium`).
+  - `nat_instance_type` — override the integration fixture NAT instance type (defaults to `t4g.nano`).
 
 These inputs are test-only fixture controls. Normal module consumers should omit them and use the published nat-zero AMI defaults.
 
@@ -377,7 +376,7 @@ flowchart TD
 1. Build the AMI with Packer in the chosen source region.
 2. Let Packer privately copy it to the regions listed in `ami/nat-zero-private-all-regions.pkrvars.hcl`.
 3. Run one us-east-1 integration gate on a single stack:
-   - deploy from the shared private test NAT AMI in `NAT_ZERO_TEST_AMI_ID`
+   - deploy from the module's promoted default NAT AMI (`variables.tf`)
    - exercise the normal NAT lifecycle
    - reapply the module with the new AMI
    - verify the old NAT is replaced and the new NAT works
@@ -491,8 +490,8 @@ flowchart LR
     end
 
     D1 -->|optional nat_ami_id +<br/>updated_nat_ami_id| RNA
-    D2 -->|no inputs,<br/>uses vars.NAT_ZERO_TEST_AMI_ID| RNA
-    D3 -->|nat_ami_id=vars.NAT_ZERO_TEST_AMI_ID<br/>updated_nat_ami_id=freshly built| RNA
+    D2 -->|no inputs,<br/>uses promoted AMI| RNA
+    D3 -->|updated_nat_ami_id=freshly built<br/>baseline=promoted AMI| RNA
 
     RNA --> TF --> GT
 ```
@@ -502,7 +501,6 @@ flowchart LR
 ```mermaid
 flowchart LR
     subgraph repo ["Repo-level"]
-        RV1[var: NAT_ZERO_TEST_AMI_ID<br/>default integration AMI]
         RV2[var: NAT_ZERO_AMI_BUILD_SUBNET_ID<br/>packer builder subnet]
         RS1[secret: INTEGRATION_ROLE_ARN]
         RS2[secret: AMI_BUILD_ROLE_ARN]
@@ -512,7 +510,6 @@ flowchart LR
     end
 
     RS1 -->|used by| IT[integration-tests.yml]
-    RV1 -->|env: TEST_NAT_AMI_ID| IT
     IES1 -->|upgrade-path test input| IT
     RS2 -->|used by| NI[nat-images.yml]
     RV2 -->|default subnet| NI

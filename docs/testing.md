@@ -64,8 +64,8 @@ Integration tests run in GitHub Actions when the `integration-test` label is add
 - Concurrency: one test at a time (`cancel-in-progress: false`)
 - Timeout: 15 minutes
 - Region: us-east-1
-- Default NAT instance type: `c8gn.medium` (overridable via `NAT_ZERO_TEST_NAT_INSTANCE_TYPE` / workflow input `nat_instance_type`)
-- Default NAT AMI: shared private test nat-zero AMI supplied via the GitHub Actions variable `NAT_ZERO_TEST_AMI_ID` unless `nat_ami_id` is supplied explicitly
+- Default NAT instance type: `t4g.nano` (overridable via `NAT_ZERO_TEST_NAT_INSTANCE_TYPE` / workflow input `nat_instance_type`)
+- Default NAT AMI: module's promoted public nat-zero AMI from `variables.tf` unless `nat_ami_id` is supplied explicitly
 - These are integration-fixture overrides only. Normal module consumers should not set `nat_ami_id`; the module defaults to the published nat-zero AMI track.
 
 ## Orphan Detection
