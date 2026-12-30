@@ -9,6 +9,7 @@ set -eu
 # c8gn ens34/ens35).
 resolve_iface_once() {
   for cand in "$@"; do
+    # Modern iproute2 (AL2023+) resolves both primary names and altnames via `dev`.
     if line=$(ip -o link show dev "$cand" 2>/dev/null); then
       name=${line#*: }
       name=${name%%:*}
@@ -17,6 +18,32 @@ resolve_iface_once() {
         printf '%s\n' "$name"
         return 0
       fi
+    fi
+
+    # Fallback: scan `ip -o link show` for `altname <cand>` if iproute2 does
+    # not resolve altnames directly via `dev`.
+    name=$(
+      ip -o link show 2>/dev/null | awk -v cand="$cand" '
+        {
+          for (i = 1; i < NF; i++) {
+            if ($i == "altname") {
+              val = $(i + 1)
+              sub(/\\$/, "", val)
+              if (val == cand) {
+                n = $2
+                sub(/:$/, "", n)
+                sub(/@.*/, "", n)
+                print n
+                exit
+              }
+            }
+          }
+        }
+      '
+    )
+    if [ -n "$name" ]; then
+      printf '%s\n' "$name"
+      return 0
     fi
   done
   return 1
