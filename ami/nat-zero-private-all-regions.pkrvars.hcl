@@ -1,6 +1,6 @@
 # Keep this list aligned with the regions we want nat-zero published into.
-# me-central-1 is intentionally excluded for now because EC2 CopyImage is
-# currently throttling there for this account.
+# me-central-1 is excluded (CopyImage throttling) and me-south-1 is excluded
+# (region disabled / not opted-in for this account).
 ami_regions = [
   "af-south-1",
   "ap-east-1",
@@ -28,7 +28,6 @@ ami_regions = [
   "eu-west-2",
   "eu-west-3",
   "il-central-1",
-  "me-south-1",
   "mx-central-1",
   "sa-east-1",
   "us-east-1",
