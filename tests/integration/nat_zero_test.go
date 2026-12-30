@@ -117,6 +117,7 @@ func TestNatZero(t *testing.T) {
 
 	initialNatAMI := strings.TrimSpace(os.Getenv("NAT_ZERO_TEST_NAT_AMI_ID"))
 	updatedNatAMI := strings.TrimSpace(os.Getenv("NAT_ZERO_TEST_UPDATED_NAT_AMI_ID"))
+	natInstanceType := strings.TrimSpace(os.Getenv("NAT_ZERO_TEST_NAT_INSTANCE_TYPE"))
 	tfVars := map[string]interface{}{
 		"name": moduleName,
 	}
@@ -127,6 +128,10 @@ func TestNatZero(t *testing.T) {
 	}
 	if updatedNatAMI != "" {
 		t.Logf("Updated NAT AMI target: %s", updatedNatAMI)
+	}
+	if natInstanceType != "" {
+		tfVars["nat_instance_type"] = natInstanceType
+		t.Logf("NAT instance type override: %s", natInstanceType)
 	}
 
 	opts := terraform.WithDefaultRetryableErrors(t, &terraform.Options{
@@ -147,7 +152,8 @@ func TestNatZero(t *testing.T) {
 	privateSubnet := terraform.Output(t, opts, "private_subnet_id")
 	lambdaName := terraform.Output(t, opts, "lambda_function_name")
 	encryptRootVolume = terraform.Output(t, opts, "encrypt_root_volume")
-	t.Logf("VPC: %s, private subnet: %s, Lambda: %s", vpcID, privateSubnet, lambdaName)
+	expectedInstanceType := terraform.Output(t, opts, "nat_instance_type")
+	t.Logf("VPC: %s, private subnet: %s, Lambda: %s, NAT instance type: %s", vpcID, privateSubnet, lambdaName, expectedInstanceType)
 
 	// Terminate test workload instances before terraform destroy.
 	defer func() {
@@ -217,6 +223,8 @@ func TestNatZero(t *testing.T) {
 
 		natEIP := natPublicIP(natInstance)
 		require.NotEmpty(t, natEIP, "NAT should have a public IP")
+		assert.Equal(t, expectedInstanceType, aws.StringValue(natInstance.InstanceType),
+			"NAT instance type should match configured nat_instance_type")
 
 		// Validate NAT tags.
 		hasScalingTag := false
@@ -405,6 +413,7 @@ func TestNatZero(t *testing.T) {
 
 		require.NotEqual(t, oldNatID, aws.StringValue(replacementNat.InstanceId), "replacement NAT should be a new instance")
 		require.Equal(t, updatedNatAMI, aws.StringValue(replacementNat.ImageId), "replacement NAT should use updated AMI")
+		require.Equal(t, expectedInstanceType, aws.StringValue(replacementNat.InstanceType), "replacement NAT should use configured nat_instance_type")
 
 		replacementEIP := natPublicIP(replacementNat)
 		require.NotEmpty(t, replacementEIP, "replacement NAT should have a public IP")
