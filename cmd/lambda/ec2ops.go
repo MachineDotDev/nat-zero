@@ -623,7 +623,6 @@ func isInstanceTypeFallbackError(ctx context.Context, err error) bool {
 			"instancetype",
 			"architecture",
 			"virtualization",
-			"network interface",
 			"ebs-optimized",
 			"ebs optimized",
 			"ena support",

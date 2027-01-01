@@ -108,6 +108,7 @@ run "deduplicates_and_trims_instance_types" {
   command = plan
 
   variables {
+    instance_type  = "t4g.nano"
     instance_types = [" c8gn.medium ", "c8gn.medium", "c7g.medium"]
   }
 
@@ -126,6 +127,14 @@ run "deduplicates_and_trims_instance_types" {
       })
     )
     error_message = "INSTANCE_TYPES_BY_AZ should trim and deduplicate entries while preserving order"
+  }
+
+  assert {
+    condition = (
+      aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"] ==
+      sha256("ami-0123456789abcdef0,c8gn.medium,on-demand,10,3000,125,true,[\"c8gn.medium\",\"c7g.medium\"]")
+    )
+    error_message = "CONFIG_VERSION must hash normalized instance_types and ignore superseded instance_type"
   }
 }
 

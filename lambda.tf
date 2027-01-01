@@ -104,14 +104,14 @@ resource "aws_lambda_function" "nat_zero" {
       TARGET_VPC_ID        = var.vpc_id
       CONFIG_VERSION = sha256(join(",", compact([
         coalesce(local.effective_ami_id, "missing"),
-        var.instance_type,
+        local.default_instance_types[0],
         var.market_type,
         tostring(var.block_device_size),
         tostring(var.block_device_iops),
         tostring(var.block_device_throughput),
         tostring(var.encrypt_root_volume),
         length(var.instance_type_by_az) > 0 ? jsonencode(var.instance_type_by_az) : null,
-        length(var.instance_types) > 0 ? jsonencode(var.instance_types) : null,
+        length(local.trimmed_instance_types) > 0 ? jsonencode(local.trimmed_instance_types) : null,
       ])))
     }
   }

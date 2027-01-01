@@ -193,21 +193,39 @@ func TestCreateNATFallback(t *testing.T) {
 			}
 		})
 
-		t.Run("unrelated parameter error stops immediately", func(t *testing.T) {
-			mock := &mockEC2{}
-			setupLT(mock)
-			mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
-				return nil, &apiError{code: "InvalidParameterValue", message: "Value (bad-tag) for parameter TagSpecifications is invalid"}
-			}
-			h := newTestHandler(mock)
-			h.InstanceTypesByAZ = map[string][]string{testAZ: {"c8gn.medium", "c7g.medium"}}
-			if got := h.createNAT(context.Background(), testAZ, testVPC); got != "" {
-				t.Fatalf("expected empty result, got %q", got)
-			}
-			if mock.callCount("RunInstances") != 1 {
-				t.Fatalf("expected 1 RunInstances call on unrelated InvalidParameterValue, got %d", mock.callCount("RunInstances"))
-			}
-		})
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{
+				name: "unrelated TagSpecifications InvalidParameterValue",
+				err:  &apiError{code: "InvalidParameterValue", message: "Value (bad-tag) for parameter TagSpecifications is invalid"},
+			},
+			{
+				name: "busy network interface InvalidParameterValue",
+				err:  &apiError{code: "InvalidParameterValue", message: "Network interface eni-123 is currently in use"},
+			},
+			{
+				name: "cross-AZ network interface InvalidParameterCombination",
+				err:  &apiError{code: "InvalidParameterCombination", message: "Network interface eni-123 is in a different availability zone than subnet"},
+			},
+		} {
+			t.Run("stops immediately on "+tc.name, func(t *testing.T) {
+				mock := &mockEC2{}
+				setupLT(mock)
+				mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+					return nil, tc.err
+				}
+				h := newTestHandler(mock)
+				h.InstanceTypesByAZ = map[string][]string{testAZ: {"c8gn.medium", "c7g.medium"}}
+				if got := h.createNAT(context.Background(), testAZ, testVPC); got != "" {
+					t.Fatalf("expected empty result, got %q", got)
+				}
+				if mock.callCount("RunInstances") != 1 {
+					t.Fatalf("expected 1 RunInstances call on %s, got %d", tc.name, mock.callCount("RunInstances"))
+				}
+			})
+		}
 	})
 
 	t.Run("stops immediately when context is canceled", func(t *testing.T) {
