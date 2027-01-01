@@ -55,13 +55,24 @@ resource "aws_iam_role_policy" "lambda_iam_policy" {
         Resource = "*"
       },
       {
-        Sid    = "EC2RunInstances"
-        Effect = "Allow"
-        Action = [
-          "ec2:RunInstances",
-          "ec2:CreateTags",
-        ]
+        Sid      = "EC2RunInstances"
+        Effect   = "Allow"
+        Action   = ["ec2:RunInstances"]
         Resource = "*"
+      },
+      {
+        Sid      = "EC2CreateTagsOnCreate"
+        Effect   = "Allow"
+        Action   = ["ec2:CreateTags"]
+        Resource = "*"
+        Condition = {
+          StringEquals = {
+            "ec2:CreateAction" = [
+              "RunInstances",
+              "AllocateAddress",
+            ]
+          }
+        }
       },
       {
         Sid    = "EC2ManageNatInstances"
