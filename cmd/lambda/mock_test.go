@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -26,6 +28,7 @@ type mockEC2 struct {
 	DescribeLaunchTemplatesFn func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error)
 	DescribeRouteTablesFn     func(ctx context.Context, params *ec2.DescribeRouteTablesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error)
 	ReplaceRouteFn            func(ctx context.Context, params *ec2.ReplaceRouteInput, optFns ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error)
+	GetConsoleOutputFn        func(ctx context.Context, params *ec2.GetConsoleOutputInput, optFns ...func(*ec2.Options)) (*ec2.GetConsoleOutputOutput, error)
 
 	// Call tracking (mutex-protected for concurrent access)
 	mu    sync.Mutex
@@ -167,6 +170,14 @@ func (m *mockEC2) ReplaceRoute(ctx context.Context, params *ec2.ReplaceRouteInpu
 	return &ec2.ReplaceRouteOutput{}, nil
 }
 
+func (m *mockEC2) GetConsoleOutput(ctx context.Context, params *ec2.GetConsoleOutputInput, optFns ...func(*ec2.Options)) (*ec2.GetConsoleOutputOutput, error) {
+	m.track("GetConsoleOutput", params)
+	if m.GetConsoleOutputFn != nil {
+		return m.GetConsoleOutputFn(ctx, params, optFns...)
+	}
+	return &ec2.GetConsoleOutputOutput{}, nil
+}
+
 type mockLambda struct {
 	InvokeFn func(ctx context.Context, params *awslambda.InvokeInput, optFns ...func(*awslambda.Options)) (*awslambda.InvokeOutput, error)
 	mu       sync.Mutex
@@ -226,6 +237,13 @@ func describeResponse(instances ...ec2types.Instance) *ec2.DescribeInstancesOutp
 	}
 	return &ec2.DescribeInstancesOutput{
 		Reservations: []ec2types.Reservation{{Instances: instances}},
+	}
+}
+
+func consoleOutput(text string, ts *time.Time) *ec2.GetConsoleOutputOutput {
+	return &ec2.GetConsoleOutputOutput{
+		Output:    aws.String(base64.StdEncoding.EncodeToString([]byte(text))),
+		Timestamp: ts,
 	}
 }
 

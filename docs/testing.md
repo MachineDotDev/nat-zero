@@ -46,13 +46,25 @@ The test uses [Terratest](https://terratest.gruntwork.io/) with a single `terraf
 1. Launch a continuous-probe workload polling `https://checkip.amazonaws.com` every ~250 ms
 2. Reapply the fixture with a different `nat_instance_type` (e.g., `c8gn.medium` → `c7g.medium`)
 3. Trigger reconciliation while continuous traffic is streaming through the old NAT
-4. Verify the replacement NAT comes up on the alternate `NatSlot` (`a` ↔ `b`), `0.0.0.0/0` switches to its private ENI, the old NAT terminates and its EIP is released, and the probe reports zero or minimal traffic loss (`<= 2` consecutive failed probes / `<= 5000 ms` max gap)
+4. Verify the replacement NAT reports SNAT readiness on its serial console (`ec2:GetConsoleOutput`), comes up on the alternate `NatSlot` (`a` ↔ `b`), `0.0.0.0/0` switches to its private ENI, the old NAT terminates and its EIP is released, and the probe reports zero or minimal traffic loss (`<= 2` consecutive failed probes / `<= 5000 ms` max gap)
+
+### Phase 4b: Instance Type Fallback
+
+1. Configure `instance_types` with an incompatible primary type (`t3.nano`) ahead of a compatible ARM64 fallback type
+2. Trigger blue/green reconciliation and verify `RunInstances` falls back cleanly to the compatible type and preserves egress
+
+### Phase 4c: Unhealthy Replacement Blocked (Console Health Check)
+
+1. Reapply the fixture with `nat_ami_id` pointing at a stock AL2023 AMI (no `snat.service` / no console readiness sentinel)
+2. Wait for the replacement to reach `running` with an EIP and pass the 60s console readiness window
+3. Verify the Lambda refuses cutover, `0.0.0.0/0` stays on the healthy NAT, and workloads keep egressing via the healthy NAT EIP
+4. Roll back `nat_ami_id` and verify the reconciler retires only the failed replacement and releases its EIP without disturbing the healthy NAT
 
 ### Phase 5: AMI Replacement
 
 1. Reapply the fixture with `NAT_ZERO_TEST_UPDATED_NAT_AMI_ID`
 2. Trigger reconciliation while a workload is active
-3. Verify the replacement NAT rotates to the alternate `NatSlot` on the new AMI and handles egress correctly
+3. Verify the replacement NAT emits the explicit `NAT_ZERO_SNAT_READY` serial console sentinel, rotates to the alternate `NatSlot` on the new AMI, and handles egress correctly
 
 ### Phase 6: Cleanup Action
 
@@ -68,7 +80,7 @@ The test uses [Terratest](https://terratest.gruntwork.io/) with a single `terraf
 Integration tests run in GitHub Actions when the `integration-test` label is added to a PR. A small router workflow handles the label event and then calls the reusable integration workflow. The tests use OIDC to assume an AWS role in a dedicated test account.
 
 - Concurrency: one test at a time (`cancel-in-progress: false`)
-- Timeout: 15 minutes
+- Timeout: 25 minutes (`go test -timeout 20m`)
 - Region: us-east-1
 - Default NAT instance type: `c8gn.medium` (overridable via `NAT_ZERO_TEST_NAT_INSTANCE_TYPE` / workflow input `nat_instance_type`)
 - Default NAT AMI: module's promoted public nat-zero AMI from `variables.tf` unless `nat_ami_id` is supplied explicitly

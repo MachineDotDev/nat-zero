@@ -100,6 +100,17 @@ resource "aws_iam_role_policy" "lambda_iam_policy" {
         }
       },
       {
+        Sid      = "EC2ReadNatConsoleOutput"
+        Effect   = "Allow"
+        Action   = ["ec2:GetConsoleOutput"]
+        Resource = "arn:*:ec2:*:*:instance/*"
+        Condition = {
+          StringEquals = {
+            "ec2:ResourceTag/${var.nat_tag_key}" = var.nat_tag_value
+          }
+        }
+      },
+      {
         Sid    = "EIPManagement"
         Effect = "Allow"
         Action = [

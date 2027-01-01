@@ -15,7 +15,11 @@ import (
 	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 )
 
-const defaultCutoverWarmup = 25 * time.Second
+const (
+	defaultCutoverReadinessTimeout = 60 * time.Second
+	defaultCutoverPollInterval     = 2 * time.Second
+	defaultCutoverEIPSettle        = 3 * time.Second
+)
 
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
@@ -85,15 +89,15 @@ func parseRouteTableMap(v string) map[string]string {
 	return m
 }
 
-func parseCutoverWarmup(v string) time.Duration {
+func parseCutoverReadinessTimeout(v string) time.Duration {
 	v = strings.TrimSpace(v)
 	if v == "" {
-		return defaultCutoverWarmup
+		return defaultCutoverReadinessTimeout
 	}
 	secs, err := strconv.Atoi(v)
-	if err != nil || secs < 0 {
-		log.Printf("Warning: invalid CUTOVER_WARMUP_SECONDS=%q, using default %s", v, defaultCutoverWarmup)
-		return defaultCutoverWarmup
+	if err != nil || secs <= 0 {
+		log.Printf("Warning: invalid CUTOVER_READINESS_TIMEOUT_SECONDS=%q, using default %s", v, defaultCutoverReadinessTimeout)
+		return defaultCutoverReadinessTimeout
 	}
 	return time.Duration(secs) * time.Second
 }
@@ -105,21 +109,23 @@ func main() {
 	}
 
 	h := &Handler{
-		EC2:                 ec2.NewFromConfig(cfg),
-		Lambda:              awslambda.NewFromConfig(cfg),
-		FunctionName:        os.Getenv("AWS_LAMBDA_FUNCTION_NAME"),
-		NATTagKey:           envOr("NAT_TAG_KEY", "nat-zero:managed"),
-		NATTagValue:         envOr("NAT_TAG_VALUE", "true"),
-		IgnoreTagKey:        envOr("IGNORE_TAG_KEY", "nat-zero:ignore"),
-		IgnoreTagValue:      envOr("IGNORE_TAG_VALUE", "true"),
-		TargetVPC:           os.Getenv("TARGET_VPC_ID"),
-		ConfigVersion:       os.Getenv("CONFIG_VERSION"),
-		AlwaysOnAZs:         parseAZSet(os.Getenv("ALWAYS_ON_AZS")),
-		RouteTableByAZ:      parseRouteTableMap(os.Getenv("ROUTE_TABLE_BY_AZ")),
-		CutoverWarmup:       parseCutoverWarmup(os.Getenv("CUTOVER_WARMUP_SECONDS")),
-		DefaultInstanceType: strings.TrimSpace(os.Getenv("DEFAULT_INSTANCE_TYPE")),
-		InstanceTypes:       parseInstanceTypes(os.Getenv("INSTANCE_TYPES")),
-		InstanceTypeByAZ:    parseInstanceTypeByAZ(os.Getenv("INSTANCE_TYPE_BY_AZ")),
+		EC2:                     ec2.NewFromConfig(cfg),
+		Lambda:                  awslambda.NewFromConfig(cfg),
+		FunctionName:            os.Getenv("AWS_LAMBDA_FUNCTION_NAME"),
+		NATTagKey:               envOr("NAT_TAG_KEY", "nat-zero:managed"),
+		NATTagValue:             envOr("NAT_TAG_VALUE", "true"),
+		IgnoreTagKey:            envOr("IGNORE_TAG_KEY", "nat-zero:ignore"),
+		IgnoreTagValue:          envOr("IGNORE_TAG_VALUE", "true"),
+		TargetVPC:               os.Getenv("TARGET_VPC_ID"),
+		ConfigVersion:           os.Getenv("CONFIG_VERSION"),
+		AlwaysOnAZs:             parseAZSet(os.Getenv("ALWAYS_ON_AZS")),
+		RouteTableByAZ:          parseRouteTableMap(os.Getenv("ROUTE_TABLE_BY_AZ")),
+		CutoverReadinessTimeout: parseCutoverReadinessTimeout(os.Getenv("CUTOVER_READINESS_TIMEOUT_SECONDS")),
+		CutoverPollInterval:     defaultCutoverPollInterval,
+		CutoverEIPSettle:        defaultCutoverEIPSettle,
+		DefaultInstanceType:     strings.TrimSpace(os.Getenv("DEFAULT_INSTANCE_TYPE")),
+		InstanceTypes:           parseInstanceTypes(os.Getenv("INSTANCE_TYPES")),
+		InstanceTypeByAZ:        parseInstanceTypeByAZ(os.Getenv("INSTANCE_TYPE_BY_AZ")),
 	}
 
 	lambda.Start(h.HandleRequest)
