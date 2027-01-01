@@ -593,6 +593,88 @@ func TestBlueGreenReplacement(t *testing.T) {
 			t.Errorf("expected route self-healed to eni-priv-a, got %q", targetENI)
 		}
 	})
+
+	t.Run("steady state propagates ReplaceRoute failure for retry", func(t *testing.T) {
+		mock := &mockEC2{}
+		workInst := makeTestInstance("i-work1", "running", testVPC, testAZ, workTags, nil)
+		natA := makeTestInstance("i-nat-a", "running", testVPC, testAZ, []ec2types.Tag{
+			{Key: aws.String("nat-zero:managed"), Value: aws.String("true")},
+			{Key: aws.String("ConfigVersion"), Value: aws.String("v2")},
+			{Key: aws.String("NatSlot"), Value: aws.String("a")},
+		}, makeDualENIs("eni-pub-a", "eni-priv-a", "1.1.1.1"))
+
+		mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+			if len(params.InstanceIds) > 0 {
+				return describeResponse(natA), nil
+			}
+			for _, f := range params.Filters {
+				if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+					return describeResponse(natA), nil
+				}
+			}
+			return describeResponse(workInst), nil
+		}
+		mock.DescribeAddressesFn = func(ctx context.Context, params *ec2.DescribeAddressesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
+			return &ec2.DescribeAddressesOutput{
+				Addresses: []ec2types.Address{{
+					AllocationId:       aws.String("eipalloc-a"),
+					NetworkInterfaceId: aws.String("eni-pub-a"),
+					PublicIp:           aws.String("1.1.1.1"),
+				}},
+			}, nil
+		}
+		mock.DescribeRouteTablesFn = func(ctx context.Context, params *ec2.DescribeRouteTablesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error) {
+			return routeTableOutput("rtb-priv-a", "eni-priv-b", ec2types.RouteStateBlackhole), nil
+		}
+		mock.ReplaceRouteFn = func(ctx context.Context, params *ec2.ReplaceRouteInput, optFns ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error) {
+			return nil, fmt.Errorf("RequestLimitExceeded")
+		}
+
+		h := newTestHandler(mock)
+		h.ConfigVersion = "v2"
+		h.RouteTableByAZ = map[string]string{testAZ: "rtb-priv-a"}
+
+		if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-nat-a", State: "running"}); err == nil {
+			t.Fatal("expected retryable error when steady-state ReplaceRoute fails")
+		}
+	})
+
+	t.Run("missing alternate slot launch template retains active old NAT", func(t *testing.T) {
+		mock := &mockEC2{}
+		workInst := makeTestInstance("i-work1", "running", testVPC, testAZ, workTags, nil)
+		oldNAT := makeTestInstance("i-nat-old", "running", testVPC, testAZ, []ec2types.Tag{
+			{Key: aws.String("nat-zero:managed"), Value: aws.String("true")},
+			{Key: aws.String("ConfigVersion"), Value: aws.String("v1")},
+			{Key: aws.String("NatSlot"), Value: aws.String("a")},
+		}, makeDualENIs("eni-pub-a", "eni-priv-a", "1.1.1.1"))
+
+		mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+			if len(params.InstanceIds) > 0 {
+				return describeResponse(workInst), nil
+			}
+			for _, f := range params.Filters {
+				if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+					return describeResponse(oldNAT), nil
+				}
+			}
+			return describeResponse(workInst), nil
+		}
+		mock.DescribeLaunchTemplatesFn = func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
+			// Only slot a returned; slot b missing.
+			return &ec2.DescribeLaunchTemplatesOutput{LaunchTemplates: dualSlotLaunchTemplates(testAZ)[:1]}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.ConfigVersion = "v2"
+		h.RouteTableByAZ = map[string]string{testAZ: "rtb-priv-a"}
+
+		if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "running"}); err == nil {
+			t.Fatal("expected retryable error when alternate slot launch template is missing")
+		}
+		if mock.callCount("TerminateInstances") != 0 {
+			t.Error("must NOT terminate active old NAT when alternate slot launch template is missing")
+		}
+	})
 }
 
 func TestFindConfiguredAZsDeduplicatesDualSlots(t *testing.T) {

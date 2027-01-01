@@ -138,6 +138,28 @@ resource "aws_lambda_invocation" "always_on_sweep" {
   ]
 }
 
+# Reconcile active NAT routes whenever private_route_table_ids changes: replacing
+# a route table recreates aws_route.nat_route pointing at slot a, so a sweep
+# re-points 0.0.0.0/0 at the active slot (e.g. slot b) immediately after apply.
+resource "aws_lambda_invocation" "route_reconcile" {
+  function_name = aws_lambda_function.nat_zero.function_name
+  input = jsonencode({
+    action          = "sweep"
+    route_table_ids = slice(var.private_route_table_ids, 0, length(var.availability_zones))
+  })
+
+  depends_on = [
+    aws_route.nat_route,
+    aws_lambda_invocation.always_on_sweep,
+    aws_network_interface.nat_public_network_interface,
+    aws_network_interface.nat_private_network_interface,
+    aws_network_interface.nat_public_network_interface_b,
+    aws_network_interface.nat_private_network_interface_b,
+    aws_cloudwatch_log_group.nat_zero_logs,
+    aws_iam_role_policy.lambda_iam_policy,
+  ]
+}
+
 resource "aws_lambda_invocation" "cleanup" {
   function_name   = aws_lambda_function.nat_zero.function_name
   input           = jsonencode({ action = "cleanup" })

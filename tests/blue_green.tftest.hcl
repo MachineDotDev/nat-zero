@@ -153,6 +153,14 @@ run "extra_route_table_ids_sliced_to_az_count" {
     )
     error_message = "ROUTE_TABLE_BY_AZ must slice extra route_table_ids to length(availability_zones)"
   }
+
+  assert {
+    condition = (
+      aws_lambda_invocation.route_reconcile.input ==
+      jsonencode({ action = "sweep", route_table_ids = ["rtb-a", "rtb-b"] })
+    )
+    error_message = "route_reconcile must sweep whenever sliced private_route_table_ids changes"
+  }
 }
 
 run "rejects_reserved_nat_tag_key" {

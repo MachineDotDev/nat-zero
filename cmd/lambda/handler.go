@@ -191,7 +191,9 @@ func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, tr
 				}
 			}
 			// Self-heal route table if it points to an idle slot (e.g. after spot replacement).
-			h.ensureRouteToNAT(ctx, az, nat)
+			if !h.ensureRouteToNAT(ctx, az, nat) {
+				return fmt.Errorf("failed to reconcile route in %s to NAT %s", az, nat.InstanceID)
+			}
 			if len(eips) > 1 {
 				log.Printf("Multiple EIPs (%d) in %s, releasing stale extras", len(eips), az)
 				h.releaseStaleEIPs(ctx, eips, nat)
@@ -325,15 +327,18 @@ func (h *Handler) reconcileReplacement(
 				altSlot, az, err, oldNAT.InstanceID)
 			return fmt.Errorf("resolve launch template for slot %s in %s: %w", altSlot, az, err)
 		}
-		if ltID != "" {
-			log.Printf("NAT %s (slot %s) has outdated config in %s (workloads=%d); launching blue/green replacement in slot %s",
-				oldNAT.InstanceID, natSlot(oldNAT), az, len(workloads), altSlot)
-			if iid := h.runNATFromLT(ctx, az, altSlot, ltID, version); iid == "" {
-				log.Printf("Blue/green replacement launch failed in %s; keeping active NAT %s running", az, oldNAT.InstanceID)
-				return fmt.Errorf("failed to launch blue/green replacement in %s slot %s", az, altSlot)
-			}
-			return nil
+		if ltID == "" {
+			log.Printf("No launch template found for slot %s in %s; keeping active NAT %s running",
+				altSlot, az, oldNAT.InstanceID)
+			return fmt.Errorf("no launch template found for slot %s in %s", altSlot, az)
 		}
+		log.Printf("NAT %s (slot %s) has outdated config in %s (workloads=%d); launching blue/green replacement in slot %s",
+			oldNAT.InstanceID, natSlot(oldNAT), az, len(workloads), altSlot)
+		if iid := h.runNATFromLT(ctx, az, altSlot, ltID, version); iid == "" {
+			log.Printf("Blue/green replacement launch failed in %s; keeping active NAT %s running", az, oldNAT.InstanceID)
+			return fmt.Errorf("failed to launch blue/green replacement in %s slot %s", az, altSlot)
+		}
+		return nil
 	}
 
 	// Fallback: oldNAT is idle (stopped/stopping) or single-slot legacy mode.
