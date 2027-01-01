@@ -236,17 +236,21 @@ func (h *Handler) startInstance(ctx context.Context, instanceID string) error {
 // capacity or instance-type error and alternative instance types are configured
 // for the AZ, it resizes the stopped instance in place with
 // ModifyInstanceAttribute and retries in preference order.
-func (h *Handler) startNAT(ctx context.Context, az string, nat *Instance) {
+func (h *Handler) startNAT(ctx context.Context, az string, nat *Instance) error {
 	err := h.startInstance(ctx, nat.InstanceID)
-	if err == nil || !isInstanceTypeFallbackError(ctx, err) {
-		return
+	if err == nil {
+		return nil
+	}
+	if !isInstanceTypeFallbackError(ctx, err) {
+		return err
 	}
 
 	candidates := h.instanceTypesForAZ(az)
 	if len(candidates) == 0 {
-		return
+		return err
 	}
 
+	lastErr := err
 	triedFallback := false
 	for _, instanceType := range candidates {
 		if instanceType == "" || instanceType == nat.InstanceType {
@@ -262,22 +266,27 @@ func (h *Handler) startNAT(ctx context.Context, az string, nat *Instance) {
 		})
 		if modErr != nil {
 			log.Printf("Failed to modify NAT %s instance type to %s: %v", nat.InstanceID, instanceType, modErr)
+			lastErr = modErr
 			if !isInstanceTypeFallbackError(ctx, modErr) {
-				return
+				return modErr
 			}
 			continue
 		}
-		if startErr := h.startInstance(ctx, nat.InstanceID); startErr == nil {
+		startErr := h.startInstance(ctx, nat.InstanceID)
+		if startErr == nil {
 			log.Printf("Started NAT %s in %s with fallback instance type %s", nat.InstanceID, az, instanceType)
-			return
-		} else if !isInstanceTypeFallbackError(ctx, startErr) {
-			return
+			return nil
+		}
+		lastErr = startErr
+		if !isInstanceTypeFallbackError(ctx, startErr) {
+			return startErr
 		}
 	}
 
 	if triedFallback {
 		log.Printf("All fallback instance types failed to start NAT %s in %s", nat.InstanceID, az)
 	}
+	return lastErr
 }
 
 func (h *Handler) stopInstance(ctx context.Context, instanceID string) {
@@ -428,15 +437,20 @@ func (h *Handler) resolveLT(ctx context.Context, az, vpc string) (string, int64)
 }
 
 func (h *Handler) createNAT(ctx context.Context, az, vpc string) string {
+	iid, _ := h.createNATWithErr(ctx, az, vpc)
+	return iid
+}
+
+func (h *Handler) createNATWithErr(ctx context.Context, az, vpc string) (string, error) {
 	ltID, version := h.resolveLT(ctx, az, vpc)
 	if ltID == "" {
 		log.Printf("No launch template for AZ=%s VPC=%s", az, vpc)
-		return ""
+		return "", nil
 	}
 	return h.runNATFromLT(ctx, az, ltID, version)
 }
 
-func (h *Handler) runNATFromLT(ctx context.Context, az, ltID string, version int64) string {
+func (h *Handler) runNATFromLT(ctx context.Context, az, ltID string, version int64) (string, error) {
 	defer timed("create_nat")()
 
 	candidates := h.instanceTypesForAZ(az)
@@ -480,7 +494,7 @@ func (h *Handler) runNATFromLT(ctx context.Context, az, ltID string, version int
 			} else {
 				log.Printf("Created NAT instance %s in %s", iid, az)
 			}
-			return iid
+			return iid, nil
 		}
 
 		if instanceType != "" {
@@ -490,10 +504,10 @@ func (h *Handler) runNATFromLT(ctx context.Context, az, ltID string, version int
 		}
 
 		if !isInstanceTypeFallbackError(ctx, err) || i == len(candidates)-1 {
-			return ""
+			return "", err
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // --- Cleanup (destroy-time) ---

@@ -107,3 +107,27 @@ resource "aws_lambda_invocation" "cleanup" {
     aws_iam_role_policy.lambda_iam_policy,
   ]
 }
+
+# Reconcile all AZs whenever the instance type policy changes (including adding
+# a fallback for a stuck/stopped NAT or removing/clearing an active fallback).
+# Serialized after cleanup and always_on_sweep to avoid colliding with
+# reserved_concurrent_executions = 1 during terraform apply.
+resource "aws_lambda_invocation" "instance_type_sweep" {
+  function_name = aws_lambda_function.nat_zero.function_name
+  input = jsonencode({
+    action                = "sweep"
+    default_instance_type = local.default_instance_type
+    instance_types        = local.trimmed_instance_types
+    instance_type_by_az   = var.instance_type_by_az
+  })
+
+  depends_on = [
+    aws_launch_template.nat_launch_template,
+    aws_network_interface.nat_public_network_interface,
+    aws_network_interface.nat_private_network_interface,
+    aws_cloudwatch_log_group.nat_zero_logs,
+    aws_iam_role_policy.lambda_iam_policy,
+    aws_lambda_invocation.cleanup,
+    aws_lambda_invocation.always_on_sweep,
+  ]
+}

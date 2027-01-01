@@ -390,7 +390,9 @@ func TestStartNATFallback(t *testing.T) {
 		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
 		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
-		h.startNAT(context.Background(), testAZ, nat)
+		if err := h.startNAT(context.Background(), testAZ, nat); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if mock.callCount("StartInstances") != 1 {
 			t.Fatalf("expected 1 StartInstances call, got %d", mock.callCount("StartInstances"))
 		}
@@ -548,7 +550,9 @@ func TestStartNATFallback(t *testing.T) {
 			h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 			nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
-			h.startNAT(context.Background(), testAZ, nat)
+			if err := h.startNAT(context.Background(), testAZ, nat); err == nil {
+				t.Fatalf("expected error propagated on %s so Lambda retries", tc.name)
+			}
 
 			if mock.callCount("ModifyInstanceAttribute") != 1 {
 				t.Fatalf("expected 1 ModifyInstanceAttribute call before stopping on %s, got %d", tc.name, mock.callCount("ModifyInstanceAttribute"))
@@ -556,7 +560,7 @@ func TestStartNATFallback(t *testing.T) {
 		})
 	}
 
-	t.Run("stops fallback loop if retry StartInstances returns InternalError", func(t *testing.T) {
+	t.Run("stops fallback loop and returns error if retry StartInstances returns InternalError", func(t *testing.T) {
 		mock := &mockEC2{}
 		attempts := 0
 		mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
@@ -571,7 +575,9 @@ func TestStartNATFallback(t *testing.T) {
 		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
-		h.startNAT(context.Background(), testAZ, nat)
+		if err := h.startNAT(context.Background(), testAZ, nat); err == nil {
+			t.Fatal("expected retry InternalError propagated so Lambda retries")
+		}
 
 		if mock.callCount("ModifyInstanceAttribute") != 1 {
 			t.Fatalf("expected 1 ModifyInstanceAttribute call before stopping on retry InternalError, got %d", mock.callCount("ModifyInstanceAttribute"))
@@ -648,5 +654,75 @@ func TestStartNATFallback(t *testing.T) {
 		if mock.callCount("StartInstances") != 2 {
 			t.Fatalf("expected 2 StartInstances calls, got %d", mock.callCount("StartInstances"))
 		}
+	})
+
+	t.Run("HandleRequest propagates transient start and launch errors for Lambda retry", func(t *testing.T) {
+		workTags := []ec2types.Tag{{Key: aws.String("App"), Value: aws.String("web")}}
+		natTags := []ec2types.Tag{{Key: aws.String("nat-zero:managed"), Value: aws.String("true")}}
+		workInst := makeTestInstance("i-work1", "pending", testVPC, testAZ, workTags, nil)
+
+		t.Run("stopped NAT transient StartInstances error propagates", func(t *testing.T) {
+			mock := &mockEC2{}
+			natInst := makeTestInstance("i-nat1", "stopped", testVPC, testAZ, natTags, nil)
+			natInst.InstanceType = ec2types.InstanceType("c8gn.medium")
+
+			mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+				if len(params.InstanceIds) > 0 {
+					return describeResponse(workInst), nil
+				}
+				for _, f := range params.Filters {
+					if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+						return describeResponse(natInst), nil
+					}
+				}
+				return describeResponse(workInst), nil
+			}
+			mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+				return nil, &apiError{code: "InternalError", message: "transient error"}
+			}
+
+			h := newTestHandler(mock)
+			h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
+
+			if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "pending"}); err == nil {
+				t.Fatal("expected HandleRequest to propagate transient StartInstances error")
+			}
+			if mock.callCount("ModifyInstanceAttribute") != 0 {
+				t.Fatalf("expected 0 ModifyInstanceAttribute calls on transient error, got %d", mock.callCount("ModifyInstanceAttribute"))
+			}
+		})
+
+		t.Run("missing NAT exhausted RunInstances error propagates", func(t *testing.T) {
+			mock := &mockEC2{}
+			mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+				if len(params.InstanceIds) > 0 {
+					return describeResponse(workInst), nil
+				}
+				for _, f := range params.Filters {
+					if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+						return describeResponse(), nil
+					}
+				}
+				return describeResponse(workInst), nil
+			}
+			mock.DescribeLaunchTemplatesFn = func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
+				return &ec2.DescribeLaunchTemplatesOutput{
+					LaunchTemplates: []ec2types.LaunchTemplate{{
+						LaunchTemplateId:    aws.String("lt-123"),
+						LatestVersionNumber: aws.Int64(1),
+					}},
+				}, nil
+			}
+			mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+			}
+
+			h := newTestHandler(mock)
+			h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
+
+			if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "pending"}); err == nil {
+				t.Fatal("expected HandleRequest to propagate exhausted RunInstances error")
+			}
+		})
 	})
 }

@@ -86,6 +86,19 @@ run "empty_instance_types_preserves_legacy_behavior" {
     )
     error_message = "ec2:CreateTags must exist and be restricted by ec2:CreateAction to RunInstances and AllocateAddress"
   }
+
+  assert {
+    condition = (
+      aws_lambda_invocation.instance_type_sweep.input ==
+      jsonencode({
+        action                = "sweep"
+        default_instance_type = "c8gn.medium"
+        instance_types        = []
+        instance_type_by_az   = {}
+      })
+    )
+    error_message = "instance_type_sweep must track instance type policy even when always_on_azs is empty"
+  }
 }
 
 run "adding_fallbacks_preserves_config_version_for_same_preferred_type" {
@@ -203,6 +216,19 @@ run "combines_instance_types_with_per_az_override" {
       jsonencode({ "eu-south-2c" = "c7g.medium" })
     )
     error_message = "INSTANCE_TYPE_BY_AZ should contain only the per-AZ overrides"
+  }
+
+  assert {
+    condition = (
+      aws_lambda_invocation.instance_type_sweep.input ==
+      jsonencode({
+        action                = "sweep"
+        default_instance_type = "c8gn.medium"
+        instance_types        = ["c8gn.medium", "c7g.medium", "t4g.small"]
+        instance_type_by_az   = { "eu-south-2c" = "c7g.medium" }
+      })
+    )
+    error_message = "instance_type_sweep input must reflect combined instance_types and instance_type_by_az policy"
   }
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 )
 
@@ -47,11 +48,10 @@ func (h *Handler) handle(ctx context.Context, event Event) error {
 		return nil
 	}
 	if event.Action == "sweep" {
-		// Sent by Terraform when always_on_azs changes: no EC2 event would
-		// otherwise start an always-on NAT in an AZ with no workloads.
+		// Sent by Terraform when always_on_azs or instance type policy changes:
+		// no EC2 event would otherwise reconcile AZs with unchanged workloads.
 		log.Println("Running sweep of all AZs")
-		h.sweepAllAZs(ctx)
-		return nil
+		return h.sweepAllAZs(ctx)
 	}
 
 	log.Printf("instance=%s state=%s", event.InstanceID, event.State)
@@ -63,12 +63,10 @@ func (h *Handler) handle(ctx context.Context, event Event) error {
 	}
 	if az == "" {
 		// Instance gone from API or wrong VPC/ignored — sweep all AZs.
-		h.sweepAllAZs(ctx)
-		return nil
+		return h.sweepAllAZs(ctx)
 	}
 
-	h.reconcile(ctx, az, vpc, event, triggerInst)
-	return nil
+	return h.reconcile(ctx, az, vpc, event, triggerInst)
 }
 
 // resolveAZ looks up the trigger instance to determine which AZ to reconcile.
@@ -90,18 +88,22 @@ func (h *Handler) resolveAZ(ctx context.Context, instanceID string) (*Instance, 
 }
 
 // sweepAllAZs reconciles every AZ that has a launch template configured.
-func (h *Handler) sweepAllAZs(ctx context.Context) {
+func (h *Handler) sweepAllAZs(ctx context.Context) error {
 	defer timed("sweep_all_azs")()
 	azs := h.findConfiguredAZs(ctx)
+	var errs []error
 	for _, az := range azs {
-		h.reconcile(ctx, az, h.TargetVPC, Event{}, nil)
+		if err := h.reconcile(ctx, az, h.TargetVPC, Event{}, nil); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // reconcile observes the current state of workloads, NAT, and EIPs in an AZ,
 // then takes at most one mutating action to converge toward the desired state.
 // triggerInst is the instance that triggered this reconcile (from resolveAZ).
-func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, triggerInst *Instance) {
+func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, triggerInst *Instance) error {
 	defer timed("reconcile")()
 
 	workloads := h.findWorkloads(ctx, az, vpc)
@@ -148,34 +150,33 @@ func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, tr
 	if needNAT {
 		if nat == nil || nat.StateName == "shutting-down" || nat.StateName == "terminated" {
 			log.Printf("Creating NAT in %s (workloads=%d)", az, len(workloads))
-			h.createNAT(ctx, az, vpc)
-			return
+			_, err := h.createNATWithErr(ctx, az, vpc)
+			return err
 		}
 		if !h.isCurrentConfig(nat) {
 			log.Printf("NAT %s has outdated config, terminating for replacement", nat.InstanceID)
 			h.terminateInstance(ctx, nat.InstanceID)
-			return
+			return nil
 		}
 		if nat.StateName == "stopped" {
 			log.Printf("Starting NAT %s", nat.InstanceID)
-			h.startNAT(ctx, az, nat)
-			return
+			return h.startNAT(ctx, az, nat)
 		}
 		if nat.StateName == "stopping" {
 			log.Printf("NAT %s is stopping, waiting for next event", nat.InstanceID)
-			return
+			return nil
 		}
 		// nat is pending or running — good
 	} else {
 		if nat != nil && (nat.StateName == "running" || nat.StateName == "pending") {
 			log.Printf("No workloads in %s, stopping NAT %s", az, nat.InstanceID)
 			h.stopInstance(ctx, nat.InstanceID)
-			return
+			return nil
 		}
 		if nat != nil && nat.StateName == "stopping" {
 			log.Printf("Reconcile %s: waiting (workloads=0, nat=stopping, eips=%d)",
 				az, len(eips))
-			return
+			return nil
 		}
 		// nat is stopped/nil — good
 	}
@@ -186,17 +187,17 @@ func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, tr
 	if natRunning && len(eips) == 0 {
 		log.Printf("NAT %s running with no EIP, allocating", nat.InstanceID)
 		h.allocateAndAttachEIP(ctx, nat, az)
-		return
+		return nil
 	}
 	if !needNAT && !natActive && len(eips) > 0 {
 		log.Printf("No workloads and NAT inactive, releasing %d EIP(s) in %s", len(eips), az)
 		h.releaseEIPs(ctx, eips)
-		return
+		return nil
 	}
 	if len(eips) > 1 {
 		log.Printf("Multiple EIPs (%d) in %s, releasing extras", len(eips), az)
 		h.releaseEIPs(ctx, eips[1:])
-		return
+		return nil
 	}
 
 	if nat != nil && nat.StateName == "pending" {
@@ -206,6 +207,7 @@ func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, tr
 		log.Printf("Reconcile %s: converged (workloads=%d, nat=%s, eips=%d)",
 			az, len(workloads), natState(nat), len(eips))
 	}
+	return nil
 }
 
 func natState(nat *Instance) string {
