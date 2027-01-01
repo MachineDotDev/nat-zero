@@ -23,6 +23,9 @@ type Handler struct {
 	ConfigVersion  string
 	// AlwaysOnAZs keeps the NAT running in these AZs even with no workloads.
 	AlwaysOnAZs map[string]bool
+	// DefaultInstanceType is the primary instance type for AZs without an
+	// override when InstanceTypes is empty.
+	DefaultInstanceType string
 	// InstanceTypes is the ordered preference list of NAT instance types for
 	// launch and start fallback.
 	InstanceTypes []string

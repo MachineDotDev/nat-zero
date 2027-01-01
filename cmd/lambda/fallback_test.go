@@ -50,15 +50,16 @@ func TestParseInstanceTypesAndOverrides(t *testing.T) {
 		}
 	})
 
-	t.Run("instanceTypesForAZ with override only returns single type", func(t *testing.T) {
+	t.Run("instanceTypesForAZ with override and default preserves override-only behavior", func(t *testing.T) {
 		h := &Handler{
-			InstanceTypeByAZ: map[string]string{"eu-south-2c": "c7g.medium"},
+			DefaultInstanceType: "c8gn.medium",
+			InstanceTypeByAZ:    map[string]string{"eu-south-2c": "c7g.medium"},
 		}
-		if got := h.instanceTypesForAZ("eu-south-2a"); len(got) != 0 {
-			t.Fatalf("expected nil/empty for non-overridden AZ, got %v", got)
+		if got, want := h.instanceTypesForAZ("eu-south-2a"), []string{"c8gn.medium"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("eu-south-2a: got %v, want %v", got, want)
 		}
 		if got, want := h.instanceTypesForAZ("eu-south-2c"), []string{"c7g.medium"}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("eu-south-2c: got %v, want %v", got, want)
+			t.Fatalf("eu-south-2c: got %v, want %v (must not fall back to DefaultInstanceType)", got, want)
 		}
 	})
 }
@@ -87,6 +88,29 @@ func TestIsCurrentConfigWithFallbackPolicy(t *testing.T) {
 		inst := &Instance{AZ: testAZ, InstanceType: "t4g.small", Tags: cfgTags}
 		if h.isCurrentConfig(inst) {
 			t.Fatal("expected NAT running removed fallback type t4g.small to be treated as outdated")
+		}
+	})
+
+	t.Run("marks NAT outdated when instance_types is cleared and NAT runs removed fallback type", func(t *testing.T) {
+		h := newTestHandler(nil)
+		h.ConfigVersion = "v1"
+		h.DefaultInstanceType = "c8gn.medium"
+		h.InstanceTypeByAZ = map[string]string{"eu-south-2c": "c7g.medium"}
+
+		// Non-overridden AZ running removed fallback c7g.medium must be replaced.
+		removedFallback := &Instance{AZ: "eu-south-2a", InstanceType: "c7g.medium", Tags: cfgTags}
+		if h.isCurrentConfig(removedFallback) {
+			t.Fatal("expected NAT running removed fallback c7g.medium in eu-south-2a to be outdated after clearing instance_types")
+		}
+		// Non-overridden AZ running the legacy default c8gn.medium remains current.
+		legacyDefault := &Instance{AZ: "eu-south-2a", InstanceType: "c8gn.medium", Tags: cfgTags}
+		if !h.isCurrentConfig(legacyDefault) {
+			t.Fatal("expected NAT running legacy default c8gn.medium in eu-south-2a to remain current")
+		}
+		// Overridden AZ running its override c7g.medium remains current.
+		overridden := &Instance{AZ: "eu-south-2c", InstanceType: "c7g.medium", Tags: cfgTags}
+		if !h.isCurrentConfig(overridden) {
+			t.Fatal("expected NAT running per-AZ override c7g.medium in eu-south-2c to remain current")
 		}
 	})
 

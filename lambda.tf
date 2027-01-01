@@ -95,14 +95,15 @@ resource "aws_lambda_function" "nat_zero" {
 
   environment {
     variables = {
-      NAT_TAG_KEY         = var.nat_tag_key
-      NAT_TAG_VALUE       = var.nat_tag_value
-      IGNORE_TAG_KEY      = var.ignore_tag_key
-      IGNORE_TAG_VALUE    = var.ignore_tag_value
-      ALWAYS_ON_AZS       = join(",", var.always_on_azs)
-      INSTANCE_TYPES      = join(",", local.trimmed_instance_types)
-      INSTANCE_TYPE_BY_AZ = jsonencode(var.instance_type_by_az)
-      TARGET_VPC_ID       = var.vpc_id
+      NAT_TAG_KEY           = var.nat_tag_key
+      NAT_TAG_VALUE         = var.nat_tag_value
+      IGNORE_TAG_KEY        = var.ignore_tag_key
+      IGNORE_TAG_VALUE      = var.ignore_tag_value
+      ALWAYS_ON_AZS         = join(",", var.always_on_azs)
+      DEFAULT_INSTANCE_TYPE = local.default_instance_type
+      INSTANCE_TYPES        = join(",", local.trimmed_instance_types)
+      INSTANCE_TYPE_BY_AZ   = jsonencode(var.instance_type_by_az)
+      TARGET_VPC_ID         = var.vpc_id
       CONFIG_VERSION = sha256(join(",", compact([
         coalesce(local.effective_ami_id, "missing"),
         local.default_instance_type,

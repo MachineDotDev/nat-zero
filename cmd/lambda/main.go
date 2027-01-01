@@ -73,16 +73,17 @@ func main() {
 	}
 
 	h := &Handler{
-		EC2:              ec2.NewFromConfig(cfg),
-		NATTagKey:        envOr("NAT_TAG_KEY", "nat-zero:managed"),
-		NATTagValue:      envOr("NAT_TAG_VALUE", "true"),
-		IgnoreTagKey:     envOr("IGNORE_TAG_KEY", "nat-zero:ignore"),
-		IgnoreTagValue:   envOr("IGNORE_TAG_VALUE", "true"),
-		TargetVPC:        os.Getenv("TARGET_VPC_ID"),
-		ConfigVersion:    os.Getenv("CONFIG_VERSION"),
-		AlwaysOnAZs:      parseAZSet(os.Getenv("ALWAYS_ON_AZS")),
-		InstanceTypes:    parseInstanceTypes(os.Getenv("INSTANCE_TYPES")),
-		InstanceTypeByAZ: parseInstanceTypeByAZ(os.Getenv("INSTANCE_TYPE_BY_AZ")),
+		EC2:                 ec2.NewFromConfig(cfg),
+		NATTagKey:           envOr("NAT_TAG_KEY", "nat-zero:managed"),
+		NATTagValue:         envOr("NAT_TAG_VALUE", "true"),
+		IgnoreTagKey:        envOr("IGNORE_TAG_KEY", "nat-zero:ignore"),
+		IgnoreTagValue:      envOr("IGNORE_TAG_VALUE", "true"),
+		TargetVPC:           os.Getenv("TARGET_VPC_ID"),
+		ConfigVersion:       os.Getenv("CONFIG_VERSION"),
+		AlwaysOnAZs:         parseAZSet(os.Getenv("ALWAYS_ON_AZS")),
+		DefaultInstanceType: strings.TrimSpace(os.Getenv("DEFAULT_INSTANCE_TYPE")),
+		InstanceTypes:       parseInstanceTypes(os.Getenv("INSTANCE_TYPES")),
+		InstanceTypeByAZ:    parseInstanceTypeByAZ(os.Getenv("INSTANCE_TYPE_BY_AZ")),
 	}
 
 	lambda.Start(h.HandleRequest)

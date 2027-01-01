@@ -41,6 +41,11 @@ run "empty_instance_types_preserves_legacy_behavior" {
   }
 
   assert {
+    condition     = aws_lambda_function.nat_zero.environment[0].variables["DEFAULT_INSTANCE_TYPE"] == "c8gn.medium"
+    error_message = "DEFAULT_INSTANCE_TYPE should pass the legacy default type for empty-list validation"
+  }
+
+  assert {
     condition     = aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES"] == ""
     error_message = "INSTANCE_TYPES should be empty when instance_types is unset"
   }

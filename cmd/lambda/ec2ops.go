@@ -201,17 +201,23 @@ func (h *Handler) terminateInstance(ctx context.Context, instanceID string) {
 
 func (h *Handler) instanceTypesForAZ(az string) []string {
 	override := strings.TrimSpace(h.InstanceTypeByAZ[az])
-	if override == "" {
+	if override != "" {
+		candidates := make([]string, 0, 1+len(h.InstanceTypes))
+		candidates = append(candidates, override)
+		for _, t := range h.InstanceTypes {
+			if t = strings.TrimSpace(t); t != "" && t != override {
+				candidates = append(candidates, t)
+			}
+		}
+		return candidates
+	}
+	if len(h.InstanceTypes) > 0 {
 		return h.InstanceTypes
 	}
-	candidates := make([]string, 0, 1+len(h.InstanceTypes))
-	candidates = append(candidates, override)
-	for _, t := range h.InstanceTypes {
-		if t = strings.TrimSpace(t); t != "" && t != override {
-			candidates = append(candidates, t)
-		}
+	if t := strings.TrimSpace(h.DefaultInstanceType); t != "" {
+		return []string{t}
 	}
-	return candidates
+	return nil
 }
 
 func (h *Handler) startInstance(ctx context.Context, instanceID string) error {
@@ -384,14 +390,16 @@ func (h *Handler) isCurrentConfig(inst *Instance) bool {
 		}
 	}
 
-	candidates := h.instanceTypesForAZ(inst.AZ)
-	if len(candidates) > 0 && inst.InstanceType != "" {
-		for _, c := range candidates {
-			if c == inst.InstanceType {
-				return true
+	if inst.InstanceType != "" && (inst.AZ != "" || len(h.InstanceTypeByAZ) == 0) {
+		candidates := h.instanceTypesForAZ(inst.AZ)
+		if len(candidates) > 0 {
+			for _, c := range candidates {
+				if c == inst.InstanceType {
+					return true
+				}
 			}
+			return false
 		}
-		return false
 	}
 
 	return true
