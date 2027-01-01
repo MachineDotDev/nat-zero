@@ -215,7 +215,7 @@ func TestTerminateDuplicateNATs(t *testing.T) {
 		nat1 := &Instance{InstanceID: "i-nat1", StateName: "running"}
 		nat2 := &Instance{InstanceID: "i-nat2", StateName: "stopped"}
 		nat3 := &Instance{InstanceID: "i-nat3", StateName: "pending"}
-		result := h.terminateDuplicateNATs(context.Background(), []*Instance{nat1, nat2, nat3})
+		result := h.terminateDuplicateNATs(context.Background(), testAZ, []*Instance{nat1, nat2, nat3})
 		if len(result) != 1 || result[0].InstanceID != "i-nat1" {
 			t.Errorf("expected [i-nat1], got %v", result)
 		}
@@ -229,7 +229,7 @@ func TestTerminateDuplicateNATs(t *testing.T) {
 		h := newTestHandler(mock)
 		nat1 := &Instance{InstanceID: "i-s1", StateName: "stopped"}
 		nat2 := &Instance{InstanceID: "i-s2", StateName: "stopped"}
-		result := h.terminateDuplicateNATs(context.Background(), []*Instance{nat1, nat2})
+		result := h.terminateDuplicateNATs(context.Background(), testAZ, []*Instance{nat1, nat2})
 		if len(result) != 1 || result[0].InstanceID != "i-s1" {
 			t.Errorf("expected [i-s1], got %v", result)
 		}

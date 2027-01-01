@@ -130,6 +130,11 @@ variable "nat_tag_key" {
   type        = string
   default     = "nat-zero:managed"
   description = "Tag key used to identify NAT instances"
+
+  validation {
+    condition     = !contains(["NatSlot", "AvailabilityZone", "VpcId", "ConfigVersion", "Name", "AZ"], var.nat_tag_key)
+    error_message = "nat_tag_key cannot use a reserved internal tag key (NatSlot, AvailabilityZone, VpcId, ConfigVersion, Name, AZ)."
+  }
 }
 
 variable "nat_tag_value" {

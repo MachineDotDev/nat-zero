@@ -155,16 +155,18 @@ Each NAT instance uses two ENIs to separate public and private traffic:
 - **EIP lifecycle**: Allocated on NAT running, released on NAT stopped — no charge when idle
 - **AMI requirement**: nat-zero needs its own AMI because the ENIs are defined up front by the launch template and the EIP is attached later by the reconciler. `fck-nat` AMIs are intentionally unsupported here because their bootstrap discovers ENIs via IMDS/AWS calls, which does not match nat-zero's deterministic dual-ENI lifecycle.
 
-## Config Versioning
+## Config Versioning & Blue/Green Cutover
 
-The Lambda tags each NAT instance with a `ConfigVersion` hash derived from AMI, instance type, market type, volume size, and encryption setting.
+The Lambda tags each NAT instance with a `ConfigVersion` hash derived from AMI, instance type, market type, volume size, and encryption setting. Each AZ pre-creates two ENI pairs and launch templates (`NatSlot = "a"` and `NatSlot = "b"`).
 
-When the reconciler detects an outdated NAT, replacement takes two events (following the "one action per invocation" pattern):
+When the reconciler detects an active NAT with an outdated `ConfigVersion`, it performs a **make-before-break (blue/green)** replacement:
 
-1. **Event 1**: Outdated config detected → terminate NAT → return
-2. **Event 2**: NAT is now `shutting-down`/`terminated` → create new NAT with current config
+1. **Event 1**: Outdated NAT running on slot `a` → launch replacement NAT on idle slot `b` while slot `a` continues serving traffic.
+2. **Event 2**: Replacement NAT on slot `b` reaches `running` → attach a fresh EIP, wait for OS/SNAT boot warmup, atomically switch `0.0.0.0/0` in the private route table via `ec2:ReplaceRoute` to slot `b`'s private ENI, then terminate the old slot `a` NAT and release its EIP.
 
-This avoids racing with ENI detachment and keeps error handling simple.
+Make-before-break cutover eliminates the 30–60s blackout for **new connections** (0 ms outage); pre-existing long-lived TCP sessions must reconnect because the replacement NAT uses a new EIP and fresh conntrack table.
+
+If the replacement fails to launch (e.g., `InsufficientInstanceCapacity`) or `ReplaceRoute` fails, the old NAT stays active with zero outage. Stopped/idle outdated NATs are terminated directly without launching a dual slot.
 
 ## Reliability
 

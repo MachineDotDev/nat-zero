@@ -22,6 +22,8 @@ type mockEC2 struct {
 	ReleaseAddressFn          func(ctx context.Context, params *ec2.ReleaseAddressInput, optFns ...func(*ec2.Options)) (*ec2.ReleaseAddressOutput, error)
 	DescribeAddressesFn       func(ctx context.Context, params *ec2.DescribeAddressesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error)
 	DescribeLaunchTemplatesFn func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error)
+	DescribeRouteTablesFn     func(ctx context.Context, params *ec2.DescribeRouteTablesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error)
+	ReplaceRouteFn            func(ctx context.Context, params *ec2.ReplaceRouteInput, optFns ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error)
 
 	// Call tracking (mutex-protected for concurrent access)
 	mu    sync.Mutex
@@ -137,6 +139,22 @@ func (m *mockEC2) DescribeLaunchTemplates(ctx context.Context, params *ec2.Descr
 		return m.DescribeLaunchTemplatesFn(ctx, params, optFns...)
 	}
 	return &ec2.DescribeLaunchTemplatesOutput{}, nil
+}
+
+func (m *mockEC2) DescribeRouteTables(ctx context.Context, params *ec2.DescribeRouteTablesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error) {
+	m.track("DescribeRouteTables", params)
+	if m.DescribeRouteTablesFn != nil {
+		return m.DescribeRouteTablesFn(ctx, params, optFns...)
+	}
+	return &ec2.DescribeRouteTablesOutput{}, nil
+}
+
+func (m *mockEC2) ReplaceRoute(ctx context.Context, params *ec2.ReplaceRouteInput, optFns ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error) {
+	m.track("ReplaceRoute", params)
+	if m.ReplaceRouteFn != nil {
+		return m.ReplaceRouteFn(ctx, params, optFns...)
+	}
+	return &ec2.ReplaceRouteOutput{}, nil
 }
 
 // --- Test helper builders ---
