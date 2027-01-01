@@ -531,16 +531,21 @@ flowchart LR
 ### `main` branch ruleset
 
 - **Pull requests required** with:
-  - **1 required approval from a code owner** — the `CODEOWNERS` file (`* @leonardosul`) means only the repo owner's approval satisfies this requirement. Reviews from non-code-owners are visible but do not count toward the required approval.
+  - **1 required approving review** — GitHub Copilot code review is enabled to approve pull requests and count toward merge requirements.
   - **Stale reviews dismissed on push**
-  - **`require_last_push_approval: true`** — the last pusher cannot count as an approver of their own push. In a solo-maintained repo with Dependabot PRs this means admin bypass is often the expected merge path.
   - **All review threads must be resolved**
   - **Allowed merge method**: squash only
-- **Required status checks**: `precommit`, `go-test`, `semantic-pr-title` (strict mode disabled, so PRs do not need to be rebased onto `main` before merge).
+- **Required status checks**: `precommit`, `go-test`, `semantic-pr-title` (strict up-to-date branch check enabled).
 - **Linear history required**
 - **No force push**
 - **No branch creation or deletion**
 - **Bypass**: the Admin role has `bypass_mode: pull_request`. Admins can merge PRs that don't meet the requirements via the "Merge without waiting for requirements" option in the merge UI, but cannot push directly to `main`.
+
+### `Copilot code review` ruleset
+
+- Active on `~DEFAULT_BRANCH` (`main`).
+- Triggers automatic GitHub Copilot code review on every push to non-draft PRs (`review_on_push: true`, `review_draft_pull_requests: false`).
+- Repo Copilot settings allow Copilot to submit `APPROVED` reviews that satisfy the `main` ruleset's 1-approval requirement when there are no active issues.
 
 ### `tags` ruleset
 
@@ -556,7 +561,7 @@ Repo-level Actions settings that back the workflow security model:
 - **Allowed actions**: the `selected` allowlist permits only GitHub-owned actions plus the publisher patterns `hashicorp/*`, `aws-actions/*`, `googleapis/*`, `pre-commit/*`, and `astral-sh/*`. Any new third-party action outside these patterns is blocked at run time.
 - **SHA-pinned references** (convention): every `uses:` reference in this repo's workflow files pins to a full-length commit SHA (e.g. `actions/checkout@34e114...f8d5 # v4`). This closes the "supply-chain tag moves" attack where an upstream action author silently retags to malicious code. The repo-wide `sha_pinning_required` enforcement setting is **not** enabled — it rejects transitive action references inside composite actions (e.g. `pre-commit/action` uses `actions/cache@v4` internally, and the enforcement check blocks the whole workflow). Pinning is maintained by convention, not by the repo-level toggle.
 - **Default workflow permissions**: `read` — any workflow that needs write permissions must declare them explicitly at the workflow or job level.
-- **`can_approve_pull_request_reviews: true`** for the default `GITHUB_TOKEN`: workflows can create and approve PRs. This is required by release-please (creates release PRs) and `nat-images.yml` (creates promotion PRs). The setting controls both creation and approval despite the name. Code owner review requirements prevent self-approval from satisfying merge gates.
+- **`can_approve_pull_request_reviews: true`** for the default `GITHUB_TOKEN`: workflows can create and approve PRs. This is required by release-please (creates release PRs) and `nat-images.yml` (creates promotion PRs). The setting controls both creation and approval despite the name.
 
 ### Merge decision flow
 
@@ -565,16 +570,13 @@ flowchart TD
     PUSH[Direct push to main] --> RULE1[blocked by ruleset<br/>PR required]
     PR_MERGE[PR merge to main] --> CHECKS{required checks<br/>all SUCCESS?}
     CHECKS -->|yes| APPROV{1 approval?}
-    APPROV -->|yes| LASTPUSH{Last pusher == approver?}
-    LASTPUSH -->|no| CONVRES{Conversations resolved?}
-    LASTPUSH -->|yes| BLOCK1[blocked by<br/>require_last_push_approval]
+    APPROV -->|yes| CONVRES{Conversations resolved?}
     CONVRES -->|yes| SQUASH[squash-merge allowed]
     CONVRES -->|no| BLOCK2[blocked — unresolved threads]
 
     CHECKS -->|required check<br/>SKIPPED or FAILED| BLOCK3[blocked on checks<br/>— skipped counts as unsatisfied]
 
-    BLOCK1 --> ADMIN{Admin + bypass_mode:<br/>pull_request?}
-    BLOCK2 --> ADMIN
+    BLOCK2 --> ADMIN{Admin + bypass_mode:<br/>pull_request?}
     BLOCK3 --> ADMIN
     APPROV -->|no| ADMIN
     ADMIN -->|yes| OVERRIDE[Merge without<br/>waiting for requirements]
