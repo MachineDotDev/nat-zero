@@ -1,6 +1,39 @@
 #!/bin/sh
 set -eu
 
+# Emit a line to stdout (routed to journal+console by snat.service) and also to
+# any non-primary active serial console device so ec2:GetConsoleOutput captures
+# it even if /dev/console is bound to tty0 instead of ttyAMA0/ttyS0.
+emit_console_line() {
+  line="$1"
+  printf '%s\n' "$line"
+  if [ -r /sys/class/tty/console/active ]; then
+    active=$(cat /sys/class/tty/console/active)
+    last=""
+    for dev in $active; do
+      last="$dev"
+    done
+    for dev in $active; do
+      case "$dev" in
+        ttyS*|ttyAMA*|hvc*)
+          if [ "$dev" != "$last" ] && [ -w "/dev/$dev" ]; then
+            printf '%s\n' "$line" > "/dev/$dev" 2>/dev/null || true
+          fi
+          ;;
+      esac
+    done
+  fi
+}
+
+on_exit() {
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    fail_ts=$(date -u +%s 2>/dev/null || printf '0')
+    emit_console_line "NAT_ZERO_SNAT_FAILED ts=$fail_ts exit_code=$status"
+  fi
+}
+trap on_exit EXIT
+
 # Resolve a primary kernel interface name from candidate names or altnames.
 # AL2023's amazon-ec2-net-utils sets deterministic altnames by EC2 device index
 # (device-number-0.0 / device-number-0 for public ENI, device-number-1.0 /
@@ -118,4 +151,17 @@ COMMIT
 EOF_IPTABLES
 
 iptables-restore < /etc/sysconfig/iptables
+
+# Verify forwarding and core SNAT rules are active before advertising readiness.
+if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != "1" ]; then
+  echo "SNAT verification failed: net.ipv4.ip_forward is not enabled" >&2
+  exit 1
+fi
+iptables -t nat -C POSTROUTING -o "$NAT_PUBLIC_IFACE" -j MASQUERADE
+iptables -C FORWARD -i "$NAT_PRIVATE_IFACE" -o "$NAT_PUBLIC_IFACE" -j ACCEPT
+iptables -C FORWARD -i "$NAT_PUBLIC_IFACE" -o "$NAT_PRIVATE_IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || printf 'unknown')
+ready_ts=$(date -u +%s 2>/dev/null || printf '0')
 echo "Configured SNAT: public=$NAT_PUBLIC_IFACE private=$NAT_PRIVATE_IFACE"
+emit_console_line "NAT_ZERO_SNAT_READY ts=$ready_ts boot_id=$boot_id public=$NAT_PUBLIC_IFACE private=$NAT_PRIVATE_IFACE"
