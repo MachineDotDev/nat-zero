@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.10.0](https://github.com/MachineDotDev/nat-zero/compare/v0.9.0...v0.10.0) (2027-01-01)
+
+
+### Features
+
+* **ami:** emit serial console SNAT readiness sentinels ([#99](https://github.com/MachineDotDev/nat-zero/issues/99)) ([60ecaa0](https://github.com/MachineDotDev/nat-zero/commit/60ecaa0a44e5fd2c7914d4e5b148deba800e95af))
+* promote nat-zero AMI nat-zero-al2023-minimal-arm64-20270101-100028 ([#102](https://github.com/MachineDotDev/nat-zero/issues/102)) ([660713b](https://github.com/MachineDotDev/nat-zero/commit/660713b971aa036fe9782f023b89495b3ebf1f58))
+* verify NAT SNAT readiness via EC2 console output before cutover ([#98](https://github.com/MachineDotDev/nat-zero/issues/98)) ([30a5119](https://github.com/MachineDotDev/nat-zero/commit/30a5119faa6ba6994723ee75c6dc31c4be8e1c84))
+
+
+### Bug Fixes
+
+* **test:** detect Lambda reserved-concurrency throttle from Reason field ([#101](https://github.com/MachineDotDev/nat-zero/issues/101)) ([c8903ae](https://github.com/MachineDotDev/nat-zero/commit/c8903aecab271ba27954adf376435f1a02c1739e))
+
 ## [0.9.0](https://github.com/MachineDotDev/nat-zero/compare/v0.8.0...v0.9.0) (2027-01-01)
 
 
