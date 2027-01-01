@@ -182,13 +182,18 @@ run "extra_route_table_ids_sliced_to_az_count" {
     condition = (
       aws_lambda_invocation.route_reconcile.input ==
       jsonencode({
-        action          = "sweep"
-        config_version  = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
-        private_eni_ids = ["eni-priv-a0", "eni-priv-a1", "eni-priv-b0", "eni-priv-b1"]
-        route_table_ids = ["rtb-a", "rtb-b"]
+        action                = "sweep"
+        always_on_azs         = []
+        async                 = true
+        config_version        = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
+        default_instance_type = "c8gn.medium"
+        instance_type_by_az   = {}
+        instance_types        = []
+        private_eni_ids       = ["eni-priv-a0", "eni-priv-a1", "eni-priv-b0", "eni-priv-b1"]
+        route_table_ids       = ["rtb-a", "rtb-b"]
       })
     )
-    error_message = "route_reconcile must sweep whenever sliced private_route_table_ids, private ENI IDs, or CONFIG_VERSION changes"
+    error_message = "route_reconcile must queue an async sweep whenever sliced private_route_table_ids, private ENI IDs, CONFIG_VERSION, always_on_azs, or instance type policy changes"
   }
 }
 

@@ -26,6 +26,42 @@ override_resource {
   }
 }
 
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface[0]
+  override_during = plan
+  values          = { id = "eni-priv-a0" }
+}
+
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface[1]
+  override_during = plan
+  values          = { id = "eni-priv-a1" }
+}
+
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface[2]
+  override_during = plan
+  values          = { id = "eni-priv-a2" }
+}
+
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface_b[0]
+  override_during = plan
+  values          = { id = "eni-priv-b0" }
+}
+
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface_b[1]
+  override_during = plan
+  values          = { id = "eni-priv-b1" }
+}
+
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface_b[2]
+  override_during = plan
+  values          = { id = "eni-priv-b2" }
+}
+
 variables {
   name                        = "test-nat"
   vpc_id                      = "vpc-12345678"
@@ -110,17 +146,20 @@ run "empty_instance_types_preserves_legacy_behavior" {
 
   assert {
     condition = (
-      aws_lambda_invocation.always_on_sweep[0].input ==
+      aws_lambda_invocation.route_reconcile.input ==
       jsonencode({
         action                = "sweep"
-        async                 = true
         always_on_azs         = []
+        async                 = true
+        config_version        = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
         default_instance_type = "c8gn.medium"
-        instance_types        = []
         instance_type_by_az   = {}
+        instance_types        = []
+        private_eni_ids       = ["eni-priv-a0", "eni-priv-a1", "eni-priv-a2", "eni-priv-b0", "eni-priv-b1", "eni-priv-b2"]
+        route_table_ids       = ["rtb-a", "rtb-b", "rtb-c"]
       })
     )
-    error_message = "always_on_sweep must queue an async sweep tracking instance type policy even when always_on_azs is empty"
+    error_message = "route_reconcile must queue an async sweep tracking instance type policy even when always_on_azs is empty"
   }
 }
 
@@ -248,17 +287,20 @@ run "combines_instance_types_with_per_az_override" {
 
   assert {
     condition = (
-      aws_lambda_invocation.always_on_sweep[0].input ==
+      aws_lambda_invocation.route_reconcile.input ==
       jsonencode({
         action                = "sweep"
-        async                 = true
         always_on_azs         = []
+        async                 = true
+        config_version        = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
         default_instance_type = "c8gn.medium"
-        instance_types        = ["c8gn.medium", "c7g.medium", "t4g.small"]
         instance_type_by_az   = { "eu-south-2c" = "c7g.medium" }
+        instance_types        = ["c8gn.medium", "c7g.medium", "t4g.small"]
+        private_eni_ids       = ["eni-priv-a0", "eni-priv-a1", "eni-priv-a2", "eni-priv-b0", "eni-priv-b1", "eni-priv-b2"]
+        route_table_ids       = ["rtb-a", "rtb-b", "rtb-c"]
       })
     )
-    error_message = "always_on_sweep input must reflect combined instance_types and instance_type_by_az policy with async=true"
+    error_message = "route_reconcile input must reflect combined instance_types and instance_type_by_az policy with async=true"
   }
 }
 

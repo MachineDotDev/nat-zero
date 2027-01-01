@@ -110,61 +110,34 @@ resource "aws_route" "nat_route" {
   }
 }
 
-# Reconcile active NAT routes and roll outdated NATs whenever the route table
-# mapping or NAT configuration changes: replacing a route table recreates
-# aws_route.nat_route pointing at slot a, and updating instance_type/ami_id
-# bumps CONFIG_VERSION without emitting an EC2 state event.
-# Waiting on eventbridge_propagation ensures follow-up NAT running events are
-# delivered, and depending on cleanup avoids colliding with
-# reserved_concurrent_executions = 1 on initial apply.
+# Queue an asynchronous sweep right after apply whenever route tables, ENIs,
+# always_on_azs, CONFIG_VERSION, or instance type policy changes: replacing a
+# route table recreates aws_route.nat_route pointing at slot a, always-on AZs
+# have no EC2 event to start their NAT, and config/policy edits otherwise wait
+# for a workload event. Using async=true hands off to Lambda's durable
+# asynchronous retry queue (maximum_retry_attempts = 2) instead of failing
+# terraform apply on transient EC2 errors. Waiting on eventbridge_propagation
+# ensures follow-up NAT running events are delivered, and depending on cleanup
+# avoids colliding with reserved_concurrent_executions = 1 on initial apply.
 resource "aws_lambda_invocation" "route_reconcile" {
-  function_name = aws_lambda_function.nat_zero.function_name
-  input = jsonencode({
-    action          = "sweep"
-    route_table_ids = slice(var.private_route_table_ids, 0, length(var.availability_zones))
-    config_version  = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
-    private_eni_ids = concat(
-      aws_network_interface.nat_private_network_interface[*].id,
-      aws_network_interface.nat_private_network_interface_b[*].id,
-    )
-  })
-
-  depends_on = [
-    aws_route.nat_route,
-    aws_launch_template.nat_launch_template,
-    aws_launch_template.nat_launch_template_b,
-    aws_network_interface.nat_public_network_interface,
-    aws_network_interface.nat_private_network_interface,
-    aws_network_interface.nat_public_network_interface_b,
-    aws_network_interface.nat_private_network_interface_b,
-    aws_cloudwatch_log_group.nat_zero_logs,
-    aws_iam_role_policy.lambda_iam_policy,
-    aws_lambda_invocation.cleanup,
-    time_sleep.eventbridge_propagation,
-  ]
-}
-
-# Queue an asynchronous sweep right after apply whenever always_on_azs or the
-# instance type policy changes: without an EC2 event, always-on AZs wouldn't
-# start and policy changes wouldn't reconcile unchanged workloads. Using
-# async=true hands off to Lambda's durable asynchronous retry queue
-# (maximum_retry_attempts = 2) instead of failing terraform apply on transient
-# EC2 errors. Runs after route_reconcile so the queued async execution never
-# competes with route_reconcile's synchronous invoke on reserved_concurrent_executions = 1.
-resource "aws_lambda_invocation" "always_on_sweep" {
-  count         = 1
   function_name = aws_lambda_function.nat_zero.function_name
   input = jsonencode({
     action                = "sweep"
     async                 = true
     always_on_azs         = sort(var.always_on_azs)
+    config_version        = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
     default_instance_type = local.default_instance_type
-    instance_types        = local.trimmed_instance_types
     instance_type_by_az   = var.instance_type_by_az
+    instance_types        = local.trimmed_instance_types
+    private_eni_ids = concat(
+      aws_network_interface.nat_private_network_interface[*].id,
+      aws_network_interface.nat_private_network_interface_b[*].id,
+    )
+    route_table_ids = slice(var.private_route_table_ids, 0, length(var.availability_zones))
   })
 
   depends_on = [
-    aws_lambda_invocation.route_reconcile,
+    aws_route.nat_route,
     aws_launch_template.nat_launch_template,
     aws_launch_template.nat_launch_template_b,
     aws_network_interface.nat_public_network_interface,
