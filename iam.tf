@@ -1,3 +1,5 @@
+data "aws_caller_identity" "current" {}
+
 resource "aws_iam_role" "nat_instance_role" {
   name_prefix = var.name
   assume_role_policy = jsonencode({
@@ -106,6 +108,12 @@ resource "aws_iam_role_policy" "lambda_iam_policy" {
         Effect   = "Allow"
         Action   = "iam:PassRole"
         Resource = aws_iam_role.nat_instance_role.arn
+      },
+      {
+        Sid      = "LambdaAsyncSweepSelfInvoke"
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = "arn:*:lambda:*:${data.aws_caller_identity.current.account_id}:function:${var.name}-nat-zero"
       },
       ], var.enable_logging ? [{
         Sid    = "CloudWatchLogs"

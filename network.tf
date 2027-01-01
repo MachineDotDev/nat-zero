@@ -79,19 +79,35 @@ resource "aws_route" "nat_route" {
 # the Lambda, waits (time_sleep), and finally removes the log group and
 # IAM resources. This prevents the cleanup invocation from recreating a
 # log group that was already destroyed.
-# Converge always-on AZs right after apply: with no workloads there is no EC2
-# event to start their NAT. Re-invoked whenever always_on_azs changes; an AZ
-# removed from the list scales down on its next event (or this sweep).
+# Queue an asynchronous sweep right after apply whenever always_on_azs or the
+# instance type policy changes: without an EC2 event, always-on AZs wouldn't
+# start and policy changes wouldn't reconcile unchanged workloads. Using
+# async=true hands off to Lambda's durable asynchronous retry queue
+# (maximum_retry_attempts = 2) instead of failing terraform apply on transient
+# EC2 errors. Waiting on eventbridge_propagation ensures follow-up NAT running
+# events are delivered, and depending on cleanup avoids colliding with
+# reserved_concurrent_executions = 1 on initial apply.
 resource "aws_lambda_invocation" "always_on_sweep" {
-  count         = length(var.always_on_azs) > 0 ? 1 : 0
+  count         = 1
   function_name = aws_lambda_function.nat_zero.function_name
-  input         = jsonencode({ action = "sweep", always_on_azs = sort(var.always_on_azs) })
+  input = jsonencode({
+    action                = "sweep"
+    async                 = true
+    always_on_azs         = sort(var.always_on_azs)
+    default_instance_type = local.default_instance_type
+    instance_types        = local.trimmed_instance_types
+    instance_type_by_az   = var.instance_type_by_az
+  })
 
   depends_on = [
+    aws_launch_template.nat_launch_template,
     aws_network_interface.nat_public_network_interface,
     aws_network_interface.nat_private_network_interface,
     aws_cloudwatch_log_group.nat_zero_logs,
     aws_iam_role_policy.lambda_iam_policy,
+    aws_lambda_function_event_invoke_config.nat_zero_invoke_config,
+    aws_lambda_invocation.cleanup,
+    time_sleep.eventbridge_propagation,
   ]
 }
 
@@ -105,29 +121,5 @@ resource "aws_lambda_invocation" "cleanup" {
     aws_network_interface.nat_private_network_interface,
     aws_cloudwatch_log_group.nat_zero_logs,
     aws_iam_role_policy.lambda_iam_policy,
-  ]
-}
-
-# Reconcile all AZs whenever the instance type policy changes (including adding
-# a fallback for a stuck/stopped NAT or removing/clearing an active fallback).
-# Serialized after cleanup and always_on_sweep to avoid colliding with
-# reserved_concurrent_executions = 1 during terraform apply.
-resource "aws_lambda_invocation" "instance_type_sweep" {
-  function_name = aws_lambda_function.nat_zero.function_name
-  input = jsonencode({
-    action                = "sweep"
-    default_instance_type = local.default_instance_type
-    instance_types        = local.trimmed_instance_types
-    instance_type_by_az   = var.instance_type_by_az
-  })
-
-  depends_on = [
-    aws_launch_template.nat_launch_template,
-    aws_network_interface.nat_public_network_interface,
-    aws_network_interface.nat_private_network_interface,
-    aws_cloudwatch_log_group.nat_zero_logs,
-    aws_iam_role_policy.lambda_iam_policy,
-    aws_lambda_invocation.cleanup,
-    aws_lambda_invocation.always_on_sweep,
   ]
 }

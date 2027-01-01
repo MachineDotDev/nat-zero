@@ -9,6 +9,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
+	awslambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 )
 
 func TestParseInstanceTypesAndOverrides(t *testing.T) {
@@ -722,6 +724,85 @@ func TestStartNATFallback(t *testing.T) {
 
 			if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "pending"}); err == nil {
 				t.Fatal("expected HandleRequest to propagate exhausted RunInstances error")
+			}
+		})
+
+		t.Run("launch template lookup error propagates while absent template returns nil", func(t *testing.T) {
+			mock := &mockEC2{}
+			mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+				if len(params.InstanceIds) > 0 {
+					return describeResponse(workInst), nil
+				}
+				for _, f := range params.Filters {
+					if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+						return describeResponse(), nil
+					}
+				}
+				return describeResponse(workInst), nil
+			}
+			mock.DescribeLaunchTemplatesFn = func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
+				return nil, &apiError{code: "RequestLimitExceeded", message: "throttled"}
+			}
+
+			h := newTestHandler(mock)
+			if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "pending"}); err == nil {
+				t.Fatal("expected HandleRequest to propagate DescribeLaunchTemplates lookup error")
+			}
+
+			// Genuinely absent launch template (unconfigured AZ) still returns nil.
+			mock.DescribeLaunchTemplatesFn = func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
+				return &ec2.DescribeLaunchTemplatesOutput{}, nil
+			}
+			if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "pending"}); err != nil {
+				t.Fatalf("expected nil for absent launch template, got %v", err)
+			}
+		})
+
+		t.Run("sweep propagates DescribeLaunchTemplates discovery errors", func(t *testing.T) {
+			mock := &mockEC2{}
+			mock.DescribeLaunchTemplatesFn = func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
+				return nil, &apiError{code: "InternalError", message: "ec2 outage"}
+			}
+
+			h := newTestHandler(mock)
+			if err := h.HandleRequest(context.Background(), Event{Action: "sweep"}); err == nil {
+				t.Fatal("expected sweep to propagate findConfiguredAZs error")
+			}
+		})
+
+		t.Run("async sweep enqueues Event self-invocation without running sweep synchronously", func(t *testing.T) {
+			mock := &mockEC2{}
+			lm := &mockLambda{}
+
+			h := newTestHandler(mock)
+			h.Lambda = lm
+			h.FunctionName = "test-nat-nat-zero"
+
+			if err := h.HandleRequest(context.Background(), Event{Action: "sweep", Async: true}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if mock.callCount("DescribeLaunchTemplates") != 0 {
+				t.Fatalf("expected no synchronous sweep calls, got %d", mock.callCount("DescribeLaunchTemplates"))
+			}
+			if len(lm.Calls) != 1 {
+				t.Fatalf("expected 1 Lambda.Invoke call, got %d", len(lm.Calls))
+			}
+			req := lm.Calls[0]
+			if aws.ToString(req.FunctionName) != "test-nat-nat-zero" {
+				t.Errorf("expected FunctionName test-nat-nat-zero, got %q", aws.ToString(req.FunctionName))
+			}
+			if req.InvocationType != awslambdatypes.InvocationTypeEvent {
+				t.Errorf("expected InvocationType Event, got %q", req.InvocationType)
+			}
+			if string(req.Payload) != `{"action":"sweep"}` {
+				t.Errorf("expected payload {\"action\":\"sweep\"}, got %s", string(req.Payload))
+			}
+
+			lm.InvokeFn = func(ctx context.Context, params *awslambda.InvokeInput, optFns ...func(*awslambda.Options)) (*awslambda.InvokeOutput, error) {
+				return nil, fmt.Errorf("AccessDeniedException")
+			}
+			if err := h.HandleRequest(context.Background(), Event{Action: "sweep", Async: true}); err == nil {
+				t.Fatal("expected queueSweep error to propagate")
 			}
 		})
 	})

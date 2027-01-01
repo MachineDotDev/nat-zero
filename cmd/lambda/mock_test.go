@@ -7,6 +7,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 )
 
 // mockEC2 implements EC2API with per-method function fields for test control.
@@ -146,6 +147,22 @@ func (m *mockEC2) DescribeLaunchTemplates(ctx context.Context, params *ec2.Descr
 		return m.DescribeLaunchTemplatesFn(ctx, params, optFns...)
 	}
 	return &ec2.DescribeLaunchTemplatesOutput{}, nil
+}
+
+type mockLambda struct {
+	InvokeFn func(ctx context.Context, params *awslambda.InvokeInput, optFns ...func(*awslambda.Options)) (*awslambda.InvokeOutput, error)
+	mu       sync.Mutex
+	Calls    []*awslambda.InvokeInput
+}
+
+func (m *mockLambda) Invoke(ctx context.Context, params *awslambda.InvokeInput, optFns ...func(*awslambda.Options)) (*awslambda.InvokeOutput, error) {
+	m.mu.Lock()
+	m.Calls = append(m.Calls, params)
+	m.mu.Unlock()
+	if m.InvokeFn != nil {
+		return m.InvokeFn(ctx, params, optFns...)
+	}
+	return &awslambda.InvokeOutput{StatusCode: 202}, nil
 }
 
 // --- Test helper builders ---

@@ -11,6 +11,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
+	awslambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go"
 )
 
@@ -140,15 +142,19 @@ func (h *Handler) findEIPs(ctx context.Context, az string) []ec2types.Address {
 }
 
 // findConfiguredAZs returns the AZs that have a launch template configured.
-func (h *Handler) findConfiguredAZs(ctx context.Context) []string {
+func (h *Handler) findConfiguredAZs(ctx context.Context) ([]string, error) {
 	defer timed("find_configured_azs")()
 	resp, err := h.EC2.DescribeLaunchTemplates(ctx, &ec2.DescribeLaunchTemplatesInput{
 		Filters: []ec2types.Filter{
 			{Name: aws.String("tag:VpcId"), Values: []string{h.TargetVPC}},
 		},
 	})
-	if err != nil || len(resp.LaunchTemplates) == 0 {
-		return nil
+	if err != nil {
+		log.Printf("Error finding configured AZs: %v", err)
+		return nil, err
+	}
+	if len(resp.LaunchTemplates) == 0 {
+		return nil, nil
 	}
 
 	var azs []string
@@ -159,7 +165,26 @@ func (h *Handler) findConfiguredAZs(ctx context.Context) []string {
 			}
 		}
 	}
-	return azs
+	return azs, nil
+}
+
+// queueSweep enqueues an asynchronous self-invocation to run a full sweep with
+// Lambda's durable asynchronous retry queue.
+func (h *Handler) queueSweep(ctx context.Context) error {
+	if h.Lambda == nil || h.FunctionName == "" {
+		return fmt.Errorf("async sweep requires Lambda client and FunctionName")
+	}
+	_, err := h.Lambda.Invoke(ctx, &awslambda.InvokeInput{
+		FunctionName:   aws.String(h.FunctionName),
+		InvocationType: awslambdatypes.InvocationTypeEvent,
+		Payload:        []byte(`{"action":"sweep"}`),
+	})
+	if err != nil {
+		log.Printf("Failed to queue async sweep on %s: %v", h.FunctionName, err)
+		return err
+	}
+	log.Printf("Queued async sweep on %s", h.FunctionName)
+	return nil
 }
 
 // --- Reconciliation actions ---
@@ -416,7 +441,7 @@ func (h *Handler) isCurrentConfig(inst *Instance) bool {
 
 // --- NAT lifecycle helpers ---
 
-func (h *Handler) resolveLT(ctx context.Context, az, vpc string) (string, int64) {
+func (h *Handler) resolveLT(ctx context.Context, az, vpc string) (string, int64, error) {
 	defer timed("resolve_lt")()
 	resp, err := h.EC2.DescribeLaunchTemplates(ctx, &ec2.DescribeLaunchTemplatesInput{
 		Filters: []ec2types.Filter{
@@ -424,8 +449,12 @@ func (h *Handler) resolveLT(ctx context.Context, az, vpc string) (string, int64)
 			{Name: aws.String("tag:VpcId"), Values: []string{vpc}},
 		},
 	})
-	if err != nil || len(resp.LaunchTemplates) == 0 {
-		return "", 0
+	if err != nil {
+		log.Printf("Error resolving launch template for AZ=%s VPC=%s: %v", az, vpc, err)
+		return "", 0, err
+	}
+	if len(resp.LaunchTemplates) == 0 {
+		return "", 0, nil
 	}
 
 	ltID := aws.ToString(resp.LaunchTemplates[0].LaunchTemplateId)
@@ -433,7 +462,7 @@ func (h *Handler) resolveLT(ctx context.Context, az, vpc string) (string, int64)
 	if version == 0 {
 		version = aws.ToInt64(resp.LaunchTemplates[0].DefaultVersionNumber)
 	}
-	return ltID, version
+	return ltID, version, nil
 }
 
 func (h *Handler) createNAT(ctx context.Context, az, vpc string) string {
@@ -442,7 +471,10 @@ func (h *Handler) createNAT(ctx context.Context, az, vpc string) string {
 }
 
 func (h *Handler) createNATWithErr(ctx context.Context, az, vpc string) (string, error) {
-	ltID, version := h.resolveLT(ctx, az, vpc)
+	ltID, version, err := h.resolveLT(ctx, az, vpc)
+	if err != nil {
+		return "", err
+	}
 	if ltID == "" {
 		log.Printf("No launch template for AZ=%s VPC=%s", az, vpc)
 		return "", nil

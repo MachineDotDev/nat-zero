@@ -4,7 +4,14 @@ import (
 	"context"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 )
+
+// LambdaInvoker is the subset of the AWS Lambda client used to enqueue
+// asynchronous self-invocations for durable sweep retries.
+type LambdaInvoker interface {
+	Invoke(ctx context.Context, params *awslambda.InvokeInput, optFns ...func(*awslambda.Options)) (*awslambda.InvokeOutput, error)
+}
 
 // EC2API is the subset of the EC2 client used by this Lambda.
 type EC2API interface {

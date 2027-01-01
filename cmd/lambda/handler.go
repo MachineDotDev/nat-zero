@@ -9,6 +9,7 @@ import (
 // Event is the Lambda input payload.
 type Event struct {
 	Action     string `json:"action,omitempty"`
+	Async      bool   `json:"async,omitempty"`
 	InstanceID string `json:"instance_id,omitempty"`
 	State      string `json:"state,omitempty"`
 }
@@ -16,6 +17,8 @@ type Event struct {
 // Handler holds the EC2 client and configuration for the Lambda.
 type Handler struct {
 	EC2            EC2API
+	Lambda         LambdaInvoker
+	FunctionName   string
 	NATTagKey      string
 	NATTagValue    string
 	IgnoreTagKey   string
@@ -48,8 +51,13 @@ func (h *Handler) handle(ctx context.Context, event Event) error {
 		return nil
 	}
 	if event.Action == "sweep" {
-		// Sent by Terraform when always_on_azs or instance type policy changes:
-		// no EC2 event would otherwise reconcile AZs with unchanged workloads.
+		if event.Async {
+			// Sent by Terraform on apply: enqueue asynchronously so Lambda's
+			// durable retry config handles transient EC2 failures instead of
+			// failing terraform apply synchronously.
+			log.Println("Queueing asynchronous sweep of all AZs")
+			return h.queueSweep(ctx)
+		}
 		log.Println("Running sweep of all AZs")
 		return h.sweepAllAZs(ctx)
 	}
@@ -90,7 +98,10 @@ func (h *Handler) resolveAZ(ctx context.Context, instanceID string) (*Instance, 
 // sweepAllAZs reconciles every AZ that has a launch template configured.
 func (h *Handler) sweepAllAZs(ctx context.Context) error {
 	defer timed("sweep_all_azs")()
-	azs := h.findConfiguredAZs(ctx)
+	azs, err := h.findConfiguredAZs(ctx)
+	if err != nil {
+		return err
+	}
 	var errs []error
 	for _, az := range azs {
 		if err := h.reconcile(ctx, az, h.TargetVPC, Event{}, nil); err != nil {

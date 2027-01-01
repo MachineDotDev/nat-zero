@@ -3,6 +3,13 @@ mock_provider "http" {}
 mock_provider "null" {}
 mock_provider "time" {}
 
+override_data {
+  target = data.aws_caller_identity.current
+  values = {
+    account_id = "123456789012"
+  }
+}
+
 override_resource {
   target          = aws_iam_role.nat_instance_role
   override_during = plan
@@ -88,16 +95,27 @@ run "empty_instance_types_preserves_legacy_behavior" {
   }
 
   assert {
+    condition = anytrue([
+      for stmt in jsondecode(aws_iam_role_policy.lambda_iam_policy.policy).Statement :
+      contains(try(tolist(stmt.Action), [tostring(stmt.Action)], []), "lambda:InvokeFunction") &&
+      stmt.Resource == "arn:*:lambda:*:123456789012:function:test-nat-nat-zero"
+    ])
+    error_message = "Lambda IAM policy must allow scoped self-invoke for async sweep queueing"
+  }
+
+  assert {
     condition = (
-      aws_lambda_invocation.instance_type_sweep.input ==
+      aws_lambda_invocation.always_on_sweep[0].input ==
       jsonencode({
         action                = "sweep"
+        async                 = true
+        always_on_azs         = []
         default_instance_type = "c8gn.medium"
         instance_types        = []
         instance_type_by_az   = {}
       })
     )
-    error_message = "instance_type_sweep must track instance type policy even when always_on_azs is empty"
+    error_message = "always_on_sweep must queue an async sweep tracking instance type policy even when always_on_azs is empty"
   }
 }
 
@@ -220,15 +238,17 @@ run "combines_instance_types_with_per_az_override" {
 
   assert {
     condition = (
-      aws_lambda_invocation.instance_type_sweep.input ==
+      aws_lambda_invocation.always_on_sweep[0].input ==
       jsonencode({
         action                = "sweep"
+        async                 = true
+        always_on_azs         = []
         default_instance_type = "c8gn.medium"
         instance_types        = ["c8gn.medium", "c7g.medium", "t4g.small"]
         instance_type_by_az   = { "eu-south-2c" = "c7g.medium" }
       })
     )
-    error_message = "instance_type_sweep input must reflect combined instance_types and instance_type_by_az policy"
+    error_message = "always_on_sweep input must reflect combined instance_types and instance_type_by_az policy with async=true"
   }
 }
 

@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 )
 
 func envOr(key, fallback string) string {
@@ -74,6 +75,8 @@ func main() {
 
 	h := &Handler{
 		EC2:                 ec2.NewFromConfig(cfg),
+		Lambda:              awslambda.NewFromConfig(cfg),
+		FunctionName:        os.Getenv("AWS_LAMBDA_FUNCTION_NAME"),
 		NATTagKey:           envOr("NAT_TAG_KEY", "nat-zero:managed"),
 		NATTagValue:         envOr("NAT_TAG_VALUE", "true"),
 		IgnoreTagKey:        envOr("IGNORE_TAG_KEY", "nat-zero:ignore"),
