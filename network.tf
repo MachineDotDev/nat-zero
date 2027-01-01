@@ -148,6 +148,10 @@ resource "aws_lambda_invocation" "route_reconcile" {
     action          = "sweep"
     route_table_ids = slice(var.private_route_table_ids, 0, length(var.availability_zones))
     config_version  = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
+    private_eni_ids = concat(
+      aws_network_interface.nat_private_network_interface[*].id,
+      aws_network_interface.nat_private_network_interface_b[*].id,
+    )
   })
 
   depends_on = [

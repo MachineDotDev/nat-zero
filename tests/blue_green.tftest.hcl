@@ -19,6 +19,30 @@ override_resource {
   }
 }
 
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface[0]
+  override_during = plan
+  values          = { id = "eni-priv-a0" }
+}
+
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface[1]
+  override_during = plan
+  values          = { id = "eni-priv-a1" }
+}
+
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface_b[0]
+  override_during = plan
+  values          = { id = "eni-priv-b0" }
+}
+
+override_resource {
+  target          = aws_network_interface.nat_private_network_interface_b[1]
+  override_during = plan
+  values          = { id = "eni-priv-b1" }
+}
+
 variables {
   name                        = "test-bg-nat"
   vpc_id                      = "vpc-12345678"
@@ -160,10 +184,11 @@ run "extra_route_table_ids_sliced_to_az_count" {
       jsonencode({
         action          = "sweep"
         config_version  = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
+        private_eni_ids = ["eni-priv-a0", "eni-priv-a1", "eni-priv-b0", "eni-priv-b1"]
         route_table_ids = ["rtb-a", "rtb-b"]
       })
     )
-    error_message = "route_reconcile must sweep whenever sliced private_route_table_ids or CONFIG_VERSION changes"
+    error_message = "route_reconcile must sweep whenever sliced private_route_table_ids, private ENI IDs, or CONFIG_VERSION changes"
   }
 }
 
