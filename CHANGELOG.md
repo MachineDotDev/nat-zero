@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.9.0](https://github.com/MachineDotDev/nat-zero/compare/v0.8.0...v0.9.0) (2027-01-01)
+
+
+### Features
+
+* add blue/green 2-slot NAT cutover for zero-downtime upgrades ([#93](https://github.com/MachineDotDev/nat-zero/issues/93)) ([4790449](https://github.com/MachineDotDev/nat-zero/commit/479044997cc81ec09c58d1321053cfff91d32b3b))
+* add ordered fallback instance_types for NAT launch and start ([#92](https://github.com/MachineDotDev/nat-zero/issues/92)) ([3bdbf92](https://github.com/MachineDotDev/nat-zero/commit/3bdbf92e7e65b9c3c98a083f131d6c828d1036d5))
+
+
+### Bug Fixes
+
+* bump golang.org/x/text from 0.37.0 to 0.39.0 in /tests/integration ([#89](https://github.com/MachineDotDev/nat-zero/issues/89)) ([345a1c8](https://github.com/MachineDotDev/nat-zero/commit/345a1c806f5f0a3aa08dbec55ce1545b6ee2eb20))
+
+
+### Documentation
+
+* add c8gn.medium and sync Copilot review ruleset docs ([#90](https://github.com/MachineDotDev/nat-zero/issues/90)) ([cbecbc2](https://github.com/MachineDotDev/nat-zero/commit/cbecbc28e9f630e414bbecc73dbd23ed1597a943))
+
 ## [0.8.0](https://github.com/MachineDotDev/nat-zero/compare/v0.7.0...v0.8.0) (2027-01-01)
 
 
