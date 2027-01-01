@@ -41,15 +41,13 @@ run "empty_instance_types_preserves_legacy_behavior" {
   }
 
   assert {
-    condition = (
-      aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES_BY_AZ"] ==
-      jsonencode({
-        "eu-south-2a" = ["c8gn.medium"]
-        "eu-south-2b" = ["c8gn.medium"]
-        "eu-south-2c" = ["c8gn.medium"]
-      })
-    )
-    error_message = "INSTANCE_TYPES_BY_AZ should fall back to [instance_type] per AZ"
+    condition     = aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES"] == ""
+    error_message = "INSTANCE_TYPES should be empty when instance_types is unset"
+  }
+
+  assert {
+    condition     = aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPE_BY_AZ"] == "{}"
+    error_message = "INSTANCE_TYPE_BY_AZ should be empty JSON object when instance_type_by_az is unset"
   }
 
   assert {
@@ -104,15 +102,13 @@ run "ordered_instance_types_supersedes_instance_type_and_updates_hash" {
   }
 
   assert {
-    condition = (
-      aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES_BY_AZ"] ==
-      jsonencode({
-        "eu-south-2a" = ["c8gn.medium", "c7g.medium", "t4g.small"]
-        "eu-south-2b" = ["c8gn.medium", "c7g.medium", "t4g.small"]
-        "eu-south-2c" = ["c8gn.medium", "c7g.medium", "t4g.small"]
-      })
-    )
-    error_message = "INSTANCE_TYPES_BY_AZ must pass ordered fallback list for every AZ"
+    condition     = aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES"] == "c8gn.medium,c7g.medium,t4g.small"
+    error_message = "INSTANCE_TYPES must pass ordered fallback list once without per-AZ duplication"
+  }
+
+  assert {
+    condition     = aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPE_BY_AZ"] == "{}"
+    error_message = "INSTANCE_TYPE_BY_AZ should be empty JSON object when no per-AZ overrides are set"
   }
 
   assert {
@@ -138,15 +134,8 @@ run "deduplicates_and_trims_instance_types" {
   }
 
   assert {
-    condition = (
-      aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES_BY_AZ"] ==
-      jsonencode({
-        "eu-south-2a" = ["c8gn.medium", "c7g.medium"]
-        "eu-south-2b" = ["c8gn.medium", "c7g.medium"]
-        "eu-south-2c" = ["c8gn.medium", "c7g.medium"]
-      })
-    )
-    error_message = "INSTANCE_TYPES_BY_AZ should trim and deduplicate entries while preserving order"
+    condition     = aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES"] == "c8gn.medium,c7g.medium"
+    error_message = "INSTANCE_TYPES should trim and deduplicate entries while preserving order"
   }
 
   assert {
@@ -179,15 +168,16 @@ run "combines_instance_types_with_per_az_override" {
   }
 
   assert {
+    condition     = aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES"] == "c8gn.medium,c7g.medium,t4g.small"
+    error_message = "INSTANCE_TYPES should contain the deduplicated ordered list once"
+  }
+
+  assert {
     condition = (
-      aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES_BY_AZ"] ==
-      jsonencode({
-        "eu-south-2a" = ["c8gn.medium", "c7g.medium", "t4g.small"]
-        "eu-south-2b" = ["c8gn.medium", "c7g.medium", "t4g.small"]
-        "eu-south-2c" = ["c7g.medium", "c8gn.medium", "t4g.small"]
-      })
+      aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPE_BY_AZ"] ==
+      jsonencode({ "eu-south-2c" = "c7g.medium" })
     )
-    error_message = "Per-AZ override should be placed first ahead of fallback types"
+    error_message = "INSTANCE_TYPE_BY_AZ should contain only the per-AZ overrides"
   }
 }
 

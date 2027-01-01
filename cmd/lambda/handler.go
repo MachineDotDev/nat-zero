@@ -23,9 +23,12 @@ type Handler struct {
 	ConfigVersion  string
 	// AlwaysOnAZs keeps the NAT running in these AZs even with no workloads.
 	AlwaysOnAZs map[string]bool
-	// InstanceTypesByAZ maps each AZ to its ordered list of preferred instance
-	// types (most preferred first) for launch and start fallback.
-	InstanceTypesByAZ map[string][]string
+	// InstanceTypes is the ordered preference list of NAT instance types for
+	// launch and start fallback.
+	InstanceTypes []string
+	// InstanceTypeByAZ maps an AZ to its preferred primary instance type override,
+	// tried ahead of InstanceTypes.
+	InstanceTypeByAZ map[string]string
 }
 
 // HandleRequest is the Lambda entry point.

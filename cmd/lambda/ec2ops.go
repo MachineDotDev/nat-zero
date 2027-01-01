@@ -200,7 +200,18 @@ func (h *Handler) terminateInstance(ctx context.Context, instanceID string) {
 }
 
 func (h *Handler) instanceTypesForAZ(az string) []string {
-	return h.InstanceTypesByAZ[az]
+	override := strings.TrimSpace(h.InstanceTypeByAZ[az])
+	if override == "" {
+		return h.InstanceTypes
+	}
+	candidates := make([]string, 0, 1+len(h.InstanceTypes))
+	candidates = append(candidates, override)
+	for _, t := range h.InstanceTypes {
+		if t = strings.TrimSpace(t); t != "" && t != override {
+			candidates = append(candidates, t)
+		}
+	}
+	return candidates
 }
 
 func (h *Handler) startInstance(ctx context.Context, instanceID string) error {

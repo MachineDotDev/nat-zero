@@ -196,7 +196,7 @@ nat-zero includes a 60-second `time_sleep` resource after target creation to mit
 
 ### Instance Type Fallback
 
-When `instance_types` is configured, Terraform passes an ordered per-AZ candidate list (`INSTANCE_TYPES_BY_AZ`) to the Lambda:
+When `instance_types` is configured, Terraform passes the ordered list once (`INSTANCE_TYPES`) alongside any per-AZ overrides (`INSTANCE_TYPE_BY_AZ`) to the Lambda:
 
 - **Launch (`RunInstances`)**: the Lambda tries each candidate type in preference order by overriding `InstanceType` on `RunInstances` against the AZ's launch template, falling back to the next entry only on recognized capacity, availability, quota, or instance-type compatibility errors (`InsufficientInstanceCapacity`, `Unsupported`, `VcpuLimitExceeded`, etc.) and stopping immediately on unrelated or transient errors (such as `InternalError`, auth, throttling, or ENI-in-use).
 - **Restart (`StartInstances`)**: if starting a stopped NAT fails with a recognized capacity or instance-type error, the Lambda resizes the stopped instance in place via `ModifyInstanceAttribute` and retries `StartInstances` across the remaining candidate types in preference order.

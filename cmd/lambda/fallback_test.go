@@ -11,28 +11,54 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 )
 
-func TestParseInstanceTypesMap(t *testing.T) {
-	t.Run("parses trims and deduplicates preserving order", func(t *testing.T) {
-		raw := `{"us-east-1a":[" c8gn.medium ","c7g.medium","c8gn.medium",""],"us-east-1b":["t4g.small"]," ":["t4g.nano"]}`
-		got := parseInstanceTypesMap(raw)
-		want := map[string][]string{
-			"us-east-1a": {"c8gn.medium", "c7g.medium"},
-			"us-east-1b": {"t4g.small"},
-		}
+func TestParseInstanceTypesAndOverrides(t *testing.T) {
+	t.Run("parseInstanceTypes trims and deduplicates preserving order", func(t *testing.T) {
+		got := parseInstanceTypes(" c8gn.medium , c7g.medium,c8gn.medium, ,t4g.small ")
+		want := []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %#v, want %#v", got, want)
 		}
-	})
-
-	t.Run("empty input returns empty map", func(t *testing.T) {
-		if got := parseInstanceTypesMap("  "); len(got) != 0 {
-			t.Fatalf("expected empty map, got %#v", got)
+		if empty := parseInstanceTypes("  "); len(empty) != 0 {
+			t.Fatalf("expected empty slice, got %#v", empty)
 		}
 	})
 
-	t.Run("invalid JSON returns empty map", func(t *testing.T) {
-		if got := parseInstanceTypesMap("{bad json"); len(got) != 0 {
-			t.Fatalf("expected empty map, got %#v", got)
+	t.Run("parseInstanceTypeByAZ parses and trims overrides", func(t *testing.T) {
+		got := parseInstanceTypeByAZ(`{" eu-south-2c ":" c7g.medium "," ":"t4g.nano","us-east-1a":"  "}`)
+		want := map[string]string{"eu-south-2c": "c7g.medium"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+		if empty := parseInstanceTypeByAZ(" "); len(empty) != 0 {
+			t.Fatalf("expected empty map, got %#v", empty)
+		}
+		if invalid := parseInstanceTypeByAZ("{bad json"); len(invalid) != 0 {
+			t.Fatalf("expected empty map on invalid JSON, got %#v", invalid)
+		}
+	})
+
+	t.Run("instanceTypesForAZ places per-AZ override first without duplicates", func(t *testing.T) {
+		h := &Handler{
+			InstanceTypes:    []string{"c8gn.medium", "c7g.medium", "t4g.small"},
+			InstanceTypeByAZ: map[string]string{"eu-south-2c": "c7g.medium"},
+		}
+		if got, want := h.instanceTypesForAZ("eu-south-2a"), []string{"c8gn.medium", "c7g.medium", "t4g.small"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("eu-south-2a: got %v, want %v", got, want)
+		}
+		if got, want := h.instanceTypesForAZ("eu-south-2c"), []string{"c7g.medium", "c8gn.medium", "t4g.small"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("eu-south-2c: got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("instanceTypesForAZ with override only returns single type", func(t *testing.T) {
+		h := &Handler{
+			InstanceTypeByAZ: map[string]string{"eu-south-2c": "c7g.medium"},
+		}
+		if got := h.instanceTypesForAZ("eu-south-2a"); len(got) != 0 {
+			t.Fatalf("expected nil/empty for non-overridden AZ, got %v", got)
+		}
+		if got, want := h.instanceTypesForAZ("eu-south-2c"), []string{"c7g.medium"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("eu-south-2c: got %v, want %v", got, want)
 		}
 	})
 }
@@ -61,15 +87,40 @@ func TestCreateNATFallback(t *testing.T) {
 		}
 
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 		got := h.createNAT(context.Background(), testAZ, testVPC)
 		if got != "i-pref" {
 			t.Fatalf("expected i-pref, got %q", got)
 		}
 		if !reflect.DeepEqual(tried, []string{"c8gn.medium"}) {
 			t.Fatalf("expected only preferred type tried, got %v", tried)
+		}
+	})
+
+	t.Run("respects per-AZ override ahead of fallback list", func(t *testing.T) {
+		mock := &mockEC2{}
+		setupLT(mock)
+		var tried []string
+		mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+			it := string(params.InstanceType)
+			tried = append(tried, it)
+			if it == "c7g.medium" {
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+			}
+			return &ec2.RunInstancesOutput{
+				Instances: []ec2types.Instance{{InstanceId: aws.String("i-az-fallback")}},
+			}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
+		h.InstanceTypeByAZ = map[string]string{testAZ: "c7g.medium"}
+
+		if got := h.createNAT(context.Background(), testAZ, testVPC); got != "i-az-fallback" {
+			t.Fatalf("expected i-az-fallback, got %q", got)
+		}
+		if !reflect.DeepEqual(tried, []string{"c7g.medium", "c8gn.medium"}) {
+			t.Fatalf("expected override first then fallback list, got %v", tried)
 		}
 	})
 
@@ -102,9 +153,7 @@ func TestCreateNATFallback(t *testing.T) {
 
 		h := newTestHandler(mock)
 		h.ConfigVersion = "cfg-v1"
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 
 		got := h.createNAT(context.Background(), testAZ, testVPC)
 		if got != "i-fallback" {
@@ -126,9 +175,7 @@ func TestCreateNATFallback(t *testing.T) {
 		}
 
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
 
 		if got := h.createNAT(context.Background(), testAZ, testVPC); got != "" {
 			t.Fatalf("expected empty instance ID, got %q", got)
@@ -155,9 +202,7 @@ func TestCreateNATFallback(t *testing.T) {
 			}
 
 			h := newTestHandler(mock)
-			h.InstanceTypesByAZ = map[string][]string{
-				testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
-			}
+			h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 
 			if got := h.createNAT(context.Background(), testAZ, testVPC); got != "" {
 				t.Fatalf("expected empty result, got %q", got)
@@ -184,7 +229,7 @@ func TestCreateNATFallback(t *testing.T) {
 				}, nil
 			}
 			h := newTestHandler(mock)
-			h.InstanceTypesByAZ = map[string][]string{testAZ: {"c8gn.medium", "c7g.medium"}}
+			h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
 			if got := h.createNAT(context.Background(), testAZ, testVPC); got != "i-ok" {
 				t.Fatalf("expected i-ok, got %q", got)
 			}
@@ -217,7 +262,7 @@ func TestCreateNATFallback(t *testing.T) {
 					return nil, tc.err
 				}
 				h := newTestHandler(mock)
-				h.InstanceTypesByAZ = map[string][]string{testAZ: {"c8gn.medium", "c7g.medium"}}
+				h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
 				if got := h.createNAT(context.Background(), testAZ, testVPC); got != "" {
 					t.Fatalf("expected empty result, got %q", got)
 				}
@@ -238,9 +283,7 @@ func TestCreateNATFallback(t *testing.T) {
 		}
 
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
 		if got := h.createNAT(ctx, testAZ, testVPC); got != "" {
 			t.Fatalf("expected empty result, got %q", got)
 		}
@@ -254,9 +297,7 @@ func TestStartNATFallback(t *testing.T) {
 	t.Run("starts without modifying when initial StartInstances succeeds", func(t *testing.T) {
 		mock := &mockEC2{}
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
 		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
 		h.startNAT(context.Background(), testAZ, nat)
@@ -289,9 +330,7 @@ func TestStartNATFallback(t *testing.T) {
 		}
 
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
 		h.startNAT(context.Background(), testAZ, nat)
@@ -328,9 +367,7 @@ func TestStartNATFallback(t *testing.T) {
 		}
 
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
 		h.startNAT(context.Background(), testAZ, nat)
@@ -363,9 +400,7 @@ func TestStartNATFallback(t *testing.T) {
 		}
 
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c7g.medium", StateName: "stopped"}
 
 		h.startNAT(context.Background(), testAZ, nat)
@@ -391,9 +426,7 @@ func TestStartNATFallback(t *testing.T) {
 			}
 
 			h := newTestHandler(mock)
-			h.InstanceTypesByAZ = map[string][]string{
-				testAZ: {"c8gn.medium", "c7g.medium"},
-			}
+			h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
 			nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
 			h.startNAT(context.Background(), testAZ, nat)
@@ -422,9 +455,7 @@ func TestStartNATFallback(t *testing.T) {
 			}
 
 			h := newTestHandler(mock)
-			h.InstanceTypesByAZ = map[string][]string{
-				testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
-			}
+			h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 			nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
 			h.startNAT(context.Background(), testAZ, nat)
@@ -447,9 +478,7 @@ func TestStartNATFallback(t *testing.T) {
 		}
 
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium", "t4g.small"}
 		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
 		h.startNAT(context.Background(), testAZ, nat)
@@ -469,9 +498,7 @@ func TestStartNATFallback(t *testing.T) {
 		}
 
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium"}
 		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
 
 		h.startNAT(context.Background(), testAZ, nat)
@@ -517,9 +544,7 @@ func TestStartNATFallback(t *testing.T) {
 		}
 
 		h := newTestHandler(mock)
-		h.InstanceTypesByAZ = map[string][]string{
-			testAZ: {"c8gn.medium", "c7g.medium"},
-		}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
 
 		if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "pending"}); err != nil {
 			t.Fatalf("unexpected error: %v", err)

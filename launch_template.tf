@@ -7,18 +7,13 @@ locals {
   )
 
   trimmed_instance_types = distinct([for v in var.instance_types : trimspace(v)])
-  default_instance_types = length(local.trimmed_instance_types) > 0 ? local.trimmed_instance_types : [var.instance_type]
-
-  instance_types_by_az = {
-    for az in var.availability_zones :
-    az => contains(keys(var.instance_type_by_az), az) ? distinct(concat([var.instance_type_by_az[az]], local.trimmed_instance_types)) : local.default_instance_types
-  }
+  default_instance_type  = length(local.trimmed_instance_types) > 0 ? local.trimmed_instance_types[0] : var.instance_type
 }
 
 resource "aws_launch_template" "nat_launch_template" {
   count         = length(var.availability_zones)
   name          = "${var.name}-${var.availability_zones[count.index]}-launch-template"
-  instance_type = local.instance_types_by_az[var.availability_zones[count.index]][0]
+  instance_type = lookup(var.instance_type_by_az, var.availability_zones[count.index], local.default_instance_type)
   image_id      = local.effective_ami_id
 
   iam_instance_profile {
