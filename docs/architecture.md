@@ -194,6 +194,13 @@ After Terraform creates the EventBridge rule and target, there's a propagation d
 
 nat-zero includes a 60-second `time_sleep` resource after target creation to mitigate this. Workloads launched immediately after `terraform apply` may still miss their initial events, but subsequent events will trigger reconciliation.
 
+### Instance Type Fallback
+
+When `instance_types` is configured, Terraform passes an ordered per-AZ candidate list (`INSTANCE_TYPES_BY_AZ`) to the Lambda:
+
+- **Launch (`RunInstances`)**: the Lambda tries each candidate type in preference order by overriding `InstanceType` on `RunInstances` against the AZ's launch template, falling back to the next entry on capacity or instance-type errors (`InsufficientInstanceCapacity`, `Unsupported`, `VcpuLimitExceeded`, etc.) and stopping immediately on unrelated errors (such as auth, throttling, or ENI-in-use).
+- **Restart (`StartInstances`)**: if starting a stopped NAT fails with a capacity or instance-type error, the Lambda resizes the stopped instance in place via `ModifyInstanceAttribute` and retries `StartInstances` across the remaining candidate types in preference order.
+
 ### NAT Stop Behavior
 
 NAT instances are stopped with `Force=true` because they're stateless packet forwarders. There's no graceful shutdown needed — the routing table instantly fails over when the ENI becomes unreachable, and workloads retry their connections.

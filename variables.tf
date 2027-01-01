@@ -56,11 +56,23 @@ variable "instance_type" {
   description = "Instance type for the NAT instance"
 }
 
+variable "instance_types" {
+  type        = list(string)
+  default     = []
+  nullable    = false
+  description = "Ordered list of preferred NAT instance types. The Lambda tries them in order and falls back to the next type on capacity or instance-type errors. Supersedes instance_type when non-empty."
+
+  validation {
+    condition     = alltrue([for v in var.instance_types : v != null ? trimspace(v) != "" : false])
+    error_message = "Every entry in instance_types must be a non-empty instance type string."
+  }
+}
+
 variable "instance_type_by_az" {
   type        = map(string)
   default     = {}
   nullable    = false
-  description = "Per-AZ instance type overrides, e.g. { \"eu-south-2c\" = \"c7g.medium\" }. AZs not listed use instance_type."
+  description = "Per-AZ instance type overrides, e.g. { \"eu-south-2c\" = \"c7g.medium\" }. AZs not listed use instance_types (if set) or instance_type."
 
   validation {
     condition     = alltrue([for az in keys(var.instance_type_by_az) : contains(var.availability_zones, az)])

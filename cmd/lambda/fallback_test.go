@@ -1,0 +1,435 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+)
+
+func TestParseInstanceTypesMap(t *testing.T) {
+	t.Run("parses trims and deduplicates preserving order", func(t *testing.T) {
+		raw := `{"us-east-1a":[" c8gn.medium ","c7g.medium","c8gn.medium",""],"us-east-1b":["t4g.small"]," ":["t4g.nano"]}`
+		got := parseInstanceTypesMap(raw)
+		want := map[string][]string{
+			"us-east-1a": {"c8gn.medium", "c7g.medium"},
+			"us-east-1b": {"t4g.small"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("empty input returns empty map", func(t *testing.T) {
+		if got := parseInstanceTypesMap("  "); len(got) != 0 {
+			t.Fatalf("expected empty map, got %#v", got)
+		}
+	})
+
+	t.Run("invalid JSON returns empty map", func(t *testing.T) {
+		if got := parseInstanceTypesMap("{bad json"); len(got) != 0 {
+			t.Fatalf("expected empty map, got %#v", got)
+		}
+	})
+}
+
+func TestCreateNATFallback(t *testing.T) {
+	setupLT := func(mock *mockEC2) {
+		mock.DescribeLaunchTemplatesFn = func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
+			return &ec2.DescribeLaunchTemplatesOutput{
+				LaunchTemplates: []ec2types.LaunchTemplate{{
+					LaunchTemplateId:    aws.String("lt-123"),
+					LatestVersionNumber: aws.Int64(3),
+				}},
+			}, nil
+		}
+	}
+
+	t.Run("uses preferred instance type on first attempt", func(t *testing.T) {
+		mock := &mockEC2{}
+		setupLT(mock)
+		var tried []string
+		mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+			tried = append(tried, string(params.InstanceType))
+			return &ec2.RunInstancesOutput{
+				Instances: []ec2types.Instance{{InstanceId: aws.String("i-pref")}},
+			}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
+		}
+		got := h.createNAT(context.Background(), testAZ, testVPC)
+		if got != "i-pref" {
+			t.Fatalf("expected i-pref, got %q", got)
+		}
+		if !reflect.DeepEqual(tried, []string{"c8gn.medium"}) {
+			t.Fatalf("expected only preferred type tried, got %v", tried)
+		}
+	})
+
+	t.Run("falls back in preference order on capacity and unsupported errors", func(t *testing.T) {
+		mock := &mockEC2{}
+		setupLT(mock)
+		var tried []string
+		mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+			it := string(params.InstanceType)
+			tried = append(tried, it)
+			if aws.ToString(params.LaunchTemplate.Version) != "3" {
+				t.Errorf("expected LT version 3 on attempt %s, got %q", it, aws.ToString(params.LaunchTemplate.Version))
+			}
+			if len(params.TagSpecifications) == 0 || aws.ToString(params.TagSpecifications[0].Tags[0].Value) != "cfg-v1" {
+				t.Errorf("expected ConfigVersion tag preserved on attempt %s", it)
+			}
+			switch it {
+			case "c8gn.medium":
+				return nil, &apiError{code: "Unsupported", message: "not supported in AZ"}
+			case "c7g.medium":
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "insufficient capacity"}
+			case "t4g.small":
+				return &ec2.RunInstancesOutput{
+					Instances: []ec2types.Instance{{InstanceId: aws.String("i-fallback")}},
+				}, nil
+			default:
+				return nil, fmt.Errorf("unexpected instance type %s", it)
+			}
+		}
+
+		h := newTestHandler(mock)
+		h.ConfigVersion = "cfg-v1"
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
+		}
+
+		got := h.createNAT(context.Background(), testAZ, testVPC)
+		if got != "i-fallback" {
+			t.Fatalf("expected i-fallback, got %q", got)
+		}
+		want := []string{"c8gn.medium", "c7g.medium", "t4g.small"}
+		if !reflect.DeepEqual(tried, want) {
+			t.Fatalf("expected attempts %v, got %v", want, tried)
+		}
+	})
+
+	t.Run("returns empty when all candidate types fail", func(t *testing.T) {
+		mock := &mockEC2{}
+		setupLT(mock)
+		var tried []string
+		mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+			tried = append(tried, string(params.InstanceType))
+			return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium"},
+		}
+
+		if got := h.createNAT(context.Background(), testAZ, testVPC); got != "" {
+			t.Fatalf("expected empty instance ID, got %q", got)
+		}
+		want := []string{"c8gn.medium", "c7g.medium"}
+		if !reflect.DeepEqual(tried, want) {
+			t.Fatalf("expected attempts %v, got %v", want, tried)
+		}
+	})
+
+	for _, code := range []string{
+		"UnauthorizedOperation",
+		"InvalidNetworkInterfaceID.InUse",
+		"RequestLimitExceeded",
+	} {
+		t.Run("stops immediately on non-fallback error "+code, func(t *testing.T) {
+			mock := &mockEC2{}
+			setupLT(mock)
+			mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+				return nil, &apiError{code: code, message: "fatal"}
+			}
+
+			h := newTestHandler(mock)
+			h.InstanceTypesByAZ = map[string][]string{
+				testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
+			}
+
+			if got := h.createNAT(context.Background(), testAZ, testVPC); got != "" {
+				t.Fatalf("expected empty result, got %q", got)
+			}
+			if mock.callCount("RunInstances") != 1 {
+				t.Fatalf("expected 1 RunInstances call on %s, got %d", code, mock.callCount("RunInstances"))
+			}
+		})
+	}
+
+	t.Run("stops immediately when context is canceled", func(t *testing.T) {
+		mock := &mockEC2{}
+		setupLT(mock)
+		ctx, cancel := context.WithCancel(context.Background())
+		mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+			cancel()
+			return nil, context.Canceled
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium"},
+		}
+		if got := h.createNAT(ctx, testAZ, testVPC); got != "" {
+			t.Fatalf("expected empty result, got %q", got)
+		}
+		if mock.callCount("RunInstances") != 1 {
+			t.Fatalf("expected 1 RunInstances call after cancel, got %d", mock.callCount("RunInstances"))
+		}
+	})
+}
+
+func TestStartNATFallback(t *testing.T) {
+	t.Run("starts without modifying when initial StartInstances succeeds", func(t *testing.T) {
+		mock := &mockEC2{}
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium"},
+		}
+		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
+
+		h.startNAT(context.Background(), testAZ, nat)
+		if mock.callCount("StartInstances") != 1 {
+			t.Fatalf("expected 1 StartInstances call, got %d", mock.callCount("StartInstances"))
+		}
+		if mock.callCount("ModifyInstanceAttribute") != 0 {
+			t.Fatalf("expected 0 ModifyInstanceAttribute calls, got %d", mock.callCount("ModifyInstanceAttribute"))
+		}
+	})
+
+	t.Run("modifies and restarts through fallback list on capacity errors", func(t *testing.T) {
+		mock := &mockEC2{}
+		currentType := "c8gn.medium"
+		var modifiedTo []string
+		var startedWith []string
+
+		mock.ModifyInstanceAttributeFn = func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
+			next := aws.ToString(params.InstanceType.Value)
+			modifiedTo = append(modifiedTo, next)
+			currentType = next
+			return &ec2.ModifyInstanceAttributeOutput{}, nil
+		}
+		mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+			startedWith = append(startedWith, currentType)
+			if currentType != "t4g.small" {
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+			}
+			return &ec2.StartInstancesOutput{}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
+		}
+		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
+
+		h.startNAT(context.Background(), testAZ, nat)
+
+		wantMod := []string{"c7g.medium", "t4g.small"}
+		if !reflect.DeepEqual(modifiedTo, wantMod) {
+			t.Fatalf("expected ModifyInstanceAttribute sequence %v, got %v", wantMod, modifiedTo)
+		}
+		wantStart := []string{"c8gn.medium", "c7g.medium", "t4g.small"}
+		if !reflect.DeepEqual(startedWith, wantStart) {
+			t.Fatalf("expected StartInstances sequence %v, got %v", wantStart, startedWith)
+		}
+	})
+
+	t.Run("skips candidate whose ModifyInstanceAttribute fails and succeeds on next", func(t *testing.T) {
+		mock := &mockEC2{}
+		currentType := "c8gn.medium"
+		var modifiedTo []string
+
+		mock.ModifyInstanceAttributeFn = func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
+			next := aws.ToString(params.InstanceType.Value)
+			modifiedTo = append(modifiedTo, next)
+			if next == "c7g.medium" {
+				return nil, &apiError{code: "InvalidParameterCombination", message: "cannot resize"}
+			}
+			currentType = next
+			return &ec2.ModifyInstanceAttributeOutput{}, nil
+		}
+		mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+			if currentType == "c8gn.medium" {
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+			}
+			return &ec2.StartInstancesOutput{}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
+		}
+		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
+
+		h.startNAT(context.Background(), testAZ, nat)
+
+		wantMod := []string{"c7g.medium", "t4g.small"}
+		if !reflect.DeepEqual(modifiedTo, wantMod) {
+			t.Fatalf("expected ModifyInstanceAttribute sequence %v, got %v", wantMod, modifiedTo)
+		}
+		if mock.callCount("StartInstances") != 2 {
+			t.Fatalf("expected 2 StartInstances calls, got %d", mock.callCount("StartInstances"))
+		}
+	})
+
+	t.Run("stopped fallback NAT retries from preferred type first", func(t *testing.T) {
+		mock := &mockEC2{}
+		currentType := "c7g.medium"
+		var modifiedTo []string
+
+		mock.ModifyInstanceAttributeFn = func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
+			next := aws.ToString(params.InstanceType.Value)
+			modifiedTo = append(modifiedTo, next)
+			currentType = next
+			return &ec2.ModifyInstanceAttributeOutput{}, nil
+		}
+		mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+			if currentType == "c8gn.medium" {
+				return &ec2.StartInstancesOutput{}, nil
+			}
+			return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
+		}
+		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c7g.medium", StateName: "stopped"}
+
+		h.startNAT(context.Background(), testAZ, nat)
+
+		if !reflect.DeepEqual(modifiedTo, []string{"c8gn.medium"}) {
+			t.Fatalf("expected preferred type c8gn.medium tried first, got %v", modifiedTo)
+		}
+	})
+
+	for _, code := range []string{
+		"IncorrectInstanceState",
+		"UnauthorizedOperation",
+		"InvalidInstanceID.NotFound",
+		"RequestLimitExceeded",
+	} {
+		t.Run("does not modify instance on non-fallback start error "+code, func(t *testing.T) {
+			mock := &mockEC2{}
+			mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+				return nil, &apiError{code: code, message: "not a type error"}
+			}
+
+			h := newTestHandler(mock)
+			h.InstanceTypesByAZ = map[string][]string{
+				testAZ: {"c8gn.medium", "c7g.medium"},
+			}
+			nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
+
+			h.startNAT(context.Background(), testAZ, nat)
+
+			if mock.callCount("ModifyInstanceAttribute") != 0 {
+				t.Fatalf("expected 0 ModifyInstanceAttribute calls on %s, got %d", code, mock.callCount("ModifyInstanceAttribute"))
+			}
+		})
+	}
+
+	t.Run("stops immediately if ModifyInstanceAttribute returns UnauthorizedOperation", func(t *testing.T) {
+		mock := &mockEC2{}
+		mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+			return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+		}
+		mock.ModifyInstanceAttributeFn = func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
+			return nil, &apiError{code: "UnauthorizedOperation", message: "denied"}
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
+		}
+		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
+
+		h.startNAT(context.Background(), testAZ, nat)
+
+		if mock.callCount("ModifyInstanceAttribute") != 1 {
+			t.Fatalf("expected 1 ModifyInstanceAttribute call before stopping, got %d", mock.callCount("ModifyInstanceAttribute"))
+		}
+	})
+
+	t.Run("does not modify when only current type is configured", func(t *testing.T) {
+		mock := &mockEC2{}
+		mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+			return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium"},
+		}
+		nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
+
+		h.startNAT(context.Background(), testAZ, nat)
+
+		if mock.callCount("ModifyInstanceAttribute") != 0 {
+			t.Fatalf("expected 0 ModifyInstanceAttribute calls, got %d", mock.callCount("ModifyInstanceAttribute"))
+		}
+	})
+
+	t.Run("reconcile recovers stopped NAT via ModifyInstanceAttribute", func(t *testing.T) {
+		mock := &mockEC2{}
+		workTags := []ec2types.Tag{{Key: aws.String("App"), Value: aws.String("web")}}
+		natTags := []ec2types.Tag{{Key: aws.String("nat-zero:managed"), Value: aws.String("true")}}
+		workInst := makeTestInstance("i-work1", "pending", testVPC, testAZ, workTags, nil)
+		natInst := makeTestInstance("i-nat1", "stopped", testVPC, testAZ, natTags, nil)
+		natInst.InstanceType = ec2types.InstanceType("c8gn.medium")
+
+		mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+			if len(params.InstanceIds) > 0 {
+				return describeResponse(workInst), nil
+			}
+			for _, f := range params.Filters {
+				if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+					return describeResponse(natInst), nil
+				}
+			}
+			return describeResponse(workInst), nil
+		}
+		mock.DescribeAddressesFn = func(ctx context.Context, params *ec2.DescribeAddressesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
+			return &ec2.DescribeAddressesOutput{}, nil
+		}
+
+		currentType := "c8gn.medium"
+		mock.ModifyInstanceAttributeFn = func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
+			currentType = aws.ToString(params.InstanceType.Value)
+			return &ec2.ModifyInstanceAttributeOutput{}, nil
+		}
+		mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+			if currentType == "c8gn.medium" {
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+			}
+			return &ec2.StartInstancesOutput{}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.InstanceTypesByAZ = map[string][]string{
+			testAZ: {"c8gn.medium", "c7g.medium"},
+		}
+
+		if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "pending"}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if currentType != "c7g.medium" {
+			t.Fatalf("expected NAT resized to c7g.medium, got %q", currentType)
+		}
+		if mock.callCount("ModifyInstanceAttribute") != 1 {
+			t.Fatalf("expected 1 ModifyInstanceAttribute call, got %d", mock.callCount("ModifyInstanceAttribute"))
+		}
+		if mock.callCount("StartInstances") != 2 {
+			t.Fatalf("expected 2 StartInstances calls, got %d", mock.callCount("StartInstances"))
+		}
+	})
+}

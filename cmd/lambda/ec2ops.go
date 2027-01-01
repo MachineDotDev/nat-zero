@@ -17,6 +17,7 @@ import (
 // Instance is a simplified EC2 instance representation.
 type Instance struct {
 	InstanceID        string
+	InstanceType      string
 	StateName         string
 	VpcID             string
 	AZ                string
@@ -35,6 +36,7 @@ func instanceFromAPI(i ec2types.Instance) *Instance {
 	}
 	return &Instance{
 		InstanceID:        aws.ToString(i.InstanceId),
+		InstanceType:      string(i.InstanceType),
 		StateName:         stateName,
 		VpcID:             aws.ToString(i.VpcId),
 		AZ:                az,
@@ -197,14 +199,67 @@ func (h *Handler) terminateInstance(ctx context.Context, instanceID string) {
 	}
 }
 
-func (h *Handler) startInstance(ctx context.Context, instanceID string) {
+func (h *Handler) instanceTypesForAZ(az string) []string {
+	return h.InstanceTypesByAZ[az]
+}
+
+func (h *Handler) startInstance(ctx context.Context, instanceID string) error {
 	_, err := h.EC2.StartInstances(ctx, &ec2.StartInstancesInput{
 		InstanceIds: []string{instanceID},
 	})
 	if err != nil {
 		log.Printf("Failed to start %s: %v", instanceID, err)
-	} else {
-		log.Printf("Started %s", instanceID)
+		return err
+	}
+	log.Printf("Started %s", instanceID)
+	return nil
+}
+
+// startNAT starts a stopped NAT instance. If StartInstances fails with a
+// capacity or instance-type error and alternative instance types are configured
+// for the AZ, it resizes the stopped instance in place with
+// ModifyInstanceAttribute and retries in preference order.
+func (h *Handler) startNAT(ctx context.Context, az string, nat *Instance) {
+	err := h.startInstance(ctx, nat.InstanceID)
+	if err == nil || isNonFallbackError(ctx, err) {
+		return
+	}
+
+	candidates := h.instanceTypesForAZ(az)
+	if len(candidates) == 0 {
+		return
+	}
+
+	triedFallback := false
+	for _, instanceType := range candidates {
+		if instanceType == "" || instanceType == nat.InstanceType {
+			continue
+		}
+		triedFallback = true
+		log.Printf("Retrying start of NAT %s in %s with fallback instance type %s", nat.InstanceID, az, instanceType)
+		_, modErr := h.EC2.ModifyInstanceAttribute(ctx, &ec2.ModifyInstanceAttributeInput{
+			InstanceId: aws.String(nat.InstanceID),
+			InstanceType: &ec2types.AttributeValue{
+				Value: aws.String(instanceType),
+			},
+		})
+		if modErr != nil {
+			log.Printf("Failed to modify NAT %s instance type to %s: %v", nat.InstanceID, instanceType, modErr)
+			if isNonFallbackError(ctx, modErr) {
+				return
+			}
+			continue
+		}
+		if startErr := h.startInstance(ctx, nat.InstanceID); startErr == nil {
+			log.Printf("Started NAT %s in %s with fallback instance type %s", nat.InstanceID, az, instanceType)
+			return
+		} else if isNonFallbackError(ctx, startErr) {
+			return
+		}
+	}
+
+	if triedFallback {
+		log.Printf("All fallback instance types failed to start NAT %s in %s", nat.InstanceID, az)
 	}
 }
 
@@ -341,44 +396,72 @@ func (h *Handler) resolveLT(ctx context.Context, az, vpc string) (string, int64)
 }
 
 func (h *Handler) createNAT(ctx context.Context, az, vpc string) string {
-	defer timed("create_nat")()
-
 	ltID, version := h.resolveLT(ctx, az, vpc)
 	if ltID == "" {
 		log.Printf("No launch template for AZ=%s VPC=%s", az, vpc)
 		return ""
 	}
+	return h.runNATFromLT(ctx, az, ltID, version)
+}
 
-	input := &ec2.RunInstancesInput{
-		LaunchTemplate: &ec2types.LaunchTemplateSpecification{
-			LaunchTemplateId: aws.String(ltID),
-		},
-		MinCount: aws.Int32(1),
-		MaxCount: aws.Int32(1),
-	}
-	if version > 0 {
-		input.LaunchTemplate.Version = aws.String(fmt.Sprintf("%d", version))
-	} else {
-		log.Printf("Launch template %s has no version metadata, using EC2 default version", ltID)
+func (h *Handler) runNATFromLT(ctx context.Context, az, ltID string, version int64) string {
+	defer timed("create_nat")()
+
+	candidates := h.instanceTypesForAZ(az)
+	if len(candidates) == 0 {
+		candidates = []string{""}
 	}
 
-	if h.ConfigVersion != "" {
-		input.TagSpecifications = []ec2types.TagSpecification{{
-			ResourceType: ec2types.ResourceTypeInstance,
-			Tags: []ec2types.Tag{
-				{Key: aws.String("ConfigVersion"), Value: aws.String(h.ConfigVersion)},
+	for i, instanceType := range candidates {
+		input := &ec2.RunInstancesInput{
+			LaunchTemplate: &ec2types.LaunchTemplateSpecification{
+				LaunchTemplateId: aws.String(ltID),
 			},
-		}}
-	}
+			MinCount: aws.Int32(1),
+			MaxCount: aws.Int32(1),
+		}
+		if version > 0 {
+			input.LaunchTemplate.Version = aws.String(fmt.Sprintf("%d", version))
+		} else if i == 0 {
+			log.Printf("Launch template %s has no version metadata, using EC2 default version", ltID)
+		}
+		if instanceType != "" {
+			input.InstanceType = ec2types.InstanceType(instanceType)
+		}
+		if h.ConfigVersion != "" {
+			input.TagSpecifications = []ec2types.TagSpecification{{
+				ResourceType: ec2types.ResourceTypeInstance,
+				Tags: []ec2types.Tag{
+					{Key: aws.String("ConfigVersion"), Value: aws.String(h.ConfigVersion)},
+				},
+			}}
+		}
 
-	resp, err := h.EC2.RunInstances(ctx, input)
-	if err != nil {
-		log.Printf("Failed to create NAT instance: %v", err)
-		return ""
+		resp, err := h.EC2.RunInstances(ctx, input)
+		if err == nil {
+			var iid string
+			if len(resp.Instances) > 0 {
+				iid = aws.ToString(resp.Instances[0].InstanceId)
+			}
+			if instanceType != "" {
+				log.Printf("Created NAT instance %s in %s (type=%s)", iid, az, instanceType)
+			} else {
+				log.Printf("Created NAT instance %s in %s", iid, az)
+			}
+			return iid
+		}
+
+		if instanceType != "" {
+			log.Printf("Failed to create NAT instance in %s with type %s: %v", az, instanceType, err)
+		} else {
+			log.Printf("Failed to create NAT instance: %v", err)
+		}
+
+		if isNonFallbackError(ctx, err) || i == len(candidates)-1 {
+			return ""
+		}
 	}
-	iid := aws.ToString(resp.Instances[0].InstanceId)
-	log.Printf("Created NAT instance %s in %s", iid, az)
-	return iid
+	return ""
 }
 
 // --- Cleanup (destroy-time) ---
@@ -497,4 +580,38 @@ func isErrCode(err error, code string) bool {
 		return ae.ErrorCode() == code
 	}
 	return strings.Contains(err.Error(), code)
+}
+
+// isNonFallbackError returns true for errors that are unrelated to the chosen
+// instance type (e.g. auth, throttling, ENI in use, invalid instance state,
+// context cancellation), where trying another instance type cannot help.
+func isNonFallbackError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	nonFallbackCodes := []string{
+		"UnauthorizedOperation",
+		"AuthFailure",
+		"AccessDenied",
+		"AccessDeniedException",
+		"RequestLimitExceeded",
+		"Throttling",
+		"ThrottlingException",
+		"InvalidNetworkInterfaceID.InUse",
+		"InvalidNetworkInterfaceID.NotFound",
+		"InvalidLaunchTemplateId.NotFound",
+		"InvalidLaunchTemplateName.NotFoundException",
+		"InvalidAMIID.NotFound",
+		"InvalidAMIID.Malformed",
+		"InvalidSubnetID.NotFound",
+		"InvalidGroup.NotFound",
+		"InvalidInstanceID.NotFound",
+		"IncorrectInstanceState",
+	}
+	for _, code := range nonFallbackCodes {
+		if isErrCode(err, code) {
+			return true
+		}
+	}
+	return false
 }

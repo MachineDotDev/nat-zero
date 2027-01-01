@@ -14,6 +14,7 @@ type mockEC2 struct {
 	DescribeInstancesFn       func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
 	RunInstancesFn            func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error)
 	StartInstancesFn          func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error)
+	ModifyInstanceAttributeFn func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error)
 	StopInstancesFn           func(ctx context.Context, params *ec2.StopInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StopInstancesOutput, error)
 	TerminateInstancesFn      func(ctx context.Context, params *ec2.TerminateInstancesInput, optFns ...func(*ec2.Options)) (*ec2.TerminateInstancesOutput, error)
 	AllocateAddressFn         func(ctx context.Context, params *ec2.AllocateAddressInput, optFns ...func(*ec2.Options)) (*ec2.AllocateAddressOutput, error)
@@ -73,6 +74,14 @@ func (m *mockEC2) StartInstances(ctx context.Context, params *ec2.StartInstances
 		return m.StartInstancesFn(ctx, params, optFns...)
 	}
 	return &ec2.StartInstancesOutput{}, nil
+}
+
+func (m *mockEC2) ModifyInstanceAttribute(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
+	m.track("ModifyInstanceAttribute", params)
+	if m.ModifyInstanceAttributeFn != nil {
+		return m.ModifyInstanceAttributeFn(ctx, params, optFns...)
+	}
+	return &ec2.ModifyInstanceAttributeOutput{}, nil
 }
 
 func (m *mockEC2) StopInstances(ctx context.Context, params *ec2.StopInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StopInstancesOutput, error) {

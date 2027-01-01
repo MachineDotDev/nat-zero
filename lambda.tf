@@ -95,12 +95,13 @@ resource "aws_lambda_function" "nat_zero" {
 
   environment {
     variables = {
-      NAT_TAG_KEY      = var.nat_tag_key
-      NAT_TAG_VALUE    = var.nat_tag_value
-      IGNORE_TAG_KEY   = var.ignore_tag_key
-      IGNORE_TAG_VALUE = var.ignore_tag_value
-      ALWAYS_ON_AZS    = join(",", var.always_on_azs)
-      TARGET_VPC_ID    = var.vpc_id
+      NAT_TAG_KEY          = var.nat_tag_key
+      NAT_TAG_VALUE        = var.nat_tag_value
+      IGNORE_TAG_KEY       = var.ignore_tag_key
+      IGNORE_TAG_VALUE     = var.ignore_tag_value
+      ALWAYS_ON_AZS        = join(",", var.always_on_azs)
+      INSTANCE_TYPES_BY_AZ = jsonencode(local.instance_types_by_az)
+      TARGET_VPC_ID        = var.vpc_id
       CONFIG_VERSION = sha256(join(",", compact([
         coalesce(local.effective_ami_id, "missing"),
         var.instance_type,
@@ -110,6 +111,7 @@ resource "aws_lambda_function" "nat_zero" {
         tostring(var.block_device_throughput),
         tostring(var.encrypt_root_volume),
         length(var.instance_type_by_az) > 0 ? jsonencode(var.instance_type_by_az) : null,
+        length(var.instance_types) > 0 ? jsonencode(var.instance_types) : null,
       ])))
     }
   }

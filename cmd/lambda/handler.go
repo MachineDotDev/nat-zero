@@ -23,6 +23,9 @@ type Handler struct {
 	ConfigVersion  string
 	// AlwaysOnAZs keeps the NAT running in these AZs even with no workloads.
 	AlwaysOnAZs map[string]bool
+	// InstanceTypesByAZ maps each AZ to its ordered list of preferred instance
+	// types (most preferred first) for launch and start fallback.
+	InstanceTypesByAZ map[string][]string
 }
 
 // HandleRequest is the Lambda entry point.
@@ -149,7 +152,7 @@ func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, tr
 		}
 		if nat.StateName == "stopped" {
 			log.Printf("Starting NAT %s", nat.InstanceID)
-			h.startInstance(ctx, nat.InstanceID)
+			h.startNAT(ctx, az, nat)
 			return
 		}
 		if nat.StateName == "stopping" {
