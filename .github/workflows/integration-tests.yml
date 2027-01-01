@@ -38,7 +38,7 @@ permissions:
 jobs:
   integration-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     environment: integration
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,4 +84,4 @@ jobs:
 
       - name: Test
         working-directory: tests/integration
-        run: go test -v -timeout 10m -count=1
+        run: go test -v -timeout 15m -count=1

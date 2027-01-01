@@ -66,6 +66,11 @@ variable "nat_instance_type" {
   default = "c8gn.medium"
 }
 
+variable "nat_instance_types" {
+  type    = list(string)
+  default = []
+}
+
 variable "nat_instance_type_by_az" {
   type    = map(string)
   default = {}
@@ -99,6 +104,7 @@ module "nat_zero" {
   private_subnets_cidr_blocks = [aws_subnet.private.cidr_block]
 
   instance_type       = var.nat_instance_type
+  instance_types      = var.nat_instance_types
   instance_type_by_az = var.nat_instance_type_by_az
   market_type         = "on-demand"
   encrypt_root_volume = var.encrypt_root_volume

@@ -155,16 +155,18 @@ Each NAT instance uses two ENIs to separate public and private traffic:
 - **EIP lifecycle**: Allocated on NAT running, released on NAT stopped — no charge when idle
 - **AMI requirement**: nat-zero needs its own AMI because the ENIs are defined up front by the launch template and the EIP is attached later by the reconciler. `fck-nat` AMIs are intentionally unsupported here because their bootstrap discovers ENIs via IMDS/AWS calls, which does not match nat-zero's deterministic dual-ENI lifecycle.
 
-## Config Versioning
+## Config Versioning & Blue/Green Cutover
 
-The Lambda tags each NAT instance with a `ConfigVersion` hash derived from AMI, instance type, market type, volume size, and encryption setting.
+The Lambda tags each NAT instance with a `ConfigVersion` hash derived from AMI, instance type, market type, volume size, and encryption setting. Each AZ pre-creates two ENI pairs and launch templates (`NatSlot = "a"` and `NatSlot = "b"`).
 
-When the reconciler detects an outdated NAT, replacement takes two events (following the "one action per invocation" pattern):
+When the reconciler detects an active NAT with an outdated `ConfigVersion`, it performs a **make-before-break (blue/green)** replacement:
 
-1. **Event 1**: Outdated config detected → terminate NAT → return
-2. **Event 2**: NAT is now `shutting-down`/`terminated` → create new NAT with current config
+1. **Event 1**: Outdated NAT running on slot `a` → launch replacement NAT on idle slot `b` while slot `a` continues serving traffic.
+2. **Event 2**: Replacement NAT on slot `b` reaches `running` → attach a fresh EIP, wait for OS/SNAT boot warmup, atomically switch `0.0.0.0/0` in the private route table via `ec2:ReplaceRoute` to slot `b`'s private ENI, then terminate the old slot `a` NAT and release its EIP.
 
-This avoids racing with ENI detachment and keeps error handling simple.
+Make-before-break cutover eliminates the 30–60s blackout for **new connections** (0 ms outage); pre-existing long-lived TCP sessions must reconnect because the replacement NAT uses a new EIP and fresh conntrack table.
+
+If the replacement fails to launch (e.g., `InsufficientInstanceCapacity`) or `ReplaceRoute` fails, the old NAT stays active with zero outage. Stopped/idle outdated NATs are terminated directly without launching a dual slot.
 
 ## Reliability
 
@@ -193,6 +195,14 @@ For destructive EIP release, nat-zero uses an additional safety guard:
 After Terraform creates the EventBridge rule and target, there's a propagation delay before events are reliably delivered. Events fired during this window may be silently dropped.
 
 nat-zero includes a 60-second `time_sleep` resource after target creation to mitigate this. Workloads launched immediately after `terraform apply` may still miss their initial events, but subsequent events will trigger reconciliation.
+
+### Instance Type Fallback
+
+When `instance_types` is configured, Terraform passes the ordered list once (`INSTANCE_TYPES`) alongside any per-AZ overrides (`INSTANCE_TYPE_BY_AZ`) to the Lambda:
+
+- **Launch (`RunInstances`)**: the Lambda tries each candidate type in preference order by overriding `InstanceType` on `RunInstances` against the AZ's launch template (for both initial launches and blue/green replacements), falling back to the next entry only on recognized capacity, availability, quota, or instance-type compatibility errors (`InsufficientInstanceCapacity`, `Unsupported`, `VcpuLimitExceeded`, etc.) and stopping immediately on unrelated or transient errors (such as `InternalError`, auth, throttling, or ENI-in-use).
+- **Restart (`StartInstances`)**: if starting a stopped NAT fails with a recognized capacity or instance-type error, the Lambda resizes the stopped instance in place via `ModifyInstanceAttribute` and retries `StartInstances` across the remaining candidate types in preference order.
+- **Policy updates**: `CONFIG_VERSION` hashes only the primary/preferred instance type so adding or removing fallback types does not disturb healthy running NATs; if a running NAT's current fallback type is removed from `instance_types`, reconciliation detects it and performs a blue/green replacement for that NAT.
 
 ### NAT Stop Behavior
 

@@ -7,6 +7,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 )
 
 // mockEC2 implements EC2API with per-method function fields for test control.
@@ -14,6 +15,7 @@ type mockEC2 struct {
 	DescribeInstancesFn       func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
 	RunInstancesFn            func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error)
 	StartInstancesFn          func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error)
+	ModifyInstanceAttributeFn func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error)
 	StopInstancesFn           func(ctx context.Context, params *ec2.StopInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StopInstancesOutput, error)
 	TerminateInstancesFn      func(ctx context.Context, params *ec2.TerminateInstancesInput, optFns ...func(*ec2.Options)) (*ec2.TerminateInstancesOutput, error)
 	AllocateAddressFn         func(ctx context.Context, params *ec2.AllocateAddressInput, optFns ...func(*ec2.Options)) (*ec2.AllocateAddressOutput, error)
@@ -22,6 +24,8 @@ type mockEC2 struct {
 	ReleaseAddressFn          func(ctx context.Context, params *ec2.ReleaseAddressInput, optFns ...func(*ec2.Options)) (*ec2.ReleaseAddressOutput, error)
 	DescribeAddressesFn       func(ctx context.Context, params *ec2.DescribeAddressesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error)
 	DescribeLaunchTemplatesFn func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error)
+	DescribeRouteTablesFn     func(ctx context.Context, params *ec2.DescribeRouteTablesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error)
+	ReplaceRouteFn            func(ctx context.Context, params *ec2.ReplaceRouteInput, optFns ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error)
 
 	// Call tracking (mutex-protected for concurrent access)
 	mu    sync.Mutex
@@ -73,6 +77,14 @@ func (m *mockEC2) StartInstances(ctx context.Context, params *ec2.StartInstances
 		return m.StartInstancesFn(ctx, params, optFns...)
 	}
 	return &ec2.StartInstancesOutput{}, nil
+}
+
+func (m *mockEC2) ModifyInstanceAttribute(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
+	m.track("ModifyInstanceAttribute", params)
+	if m.ModifyInstanceAttributeFn != nil {
+		return m.ModifyInstanceAttributeFn(ctx, params, optFns...)
+	}
+	return &ec2.ModifyInstanceAttributeOutput{}, nil
 }
 
 func (m *mockEC2) StopInstances(ctx context.Context, params *ec2.StopInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StopInstancesOutput, error) {
@@ -137,6 +149,38 @@ func (m *mockEC2) DescribeLaunchTemplates(ctx context.Context, params *ec2.Descr
 		return m.DescribeLaunchTemplatesFn(ctx, params, optFns...)
 	}
 	return &ec2.DescribeLaunchTemplatesOutput{}, nil
+}
+
+func (m *mockEC2) DescribeRouteTables(ctx context.Context, params *ec2.DescribeRouteTablesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error) {
+	m.track("DescribeRouteTables", params)
+	if m.DescribeRouteTablesFn != nil {
+		return m.DescribeRouteTablesFn(ctx, params, optFns...)
+	}
+	return &ec2.DescribeRouteTablesOutput{}, nil
+}
+
+func (m *mockEC2) ReplaceRoute(ctx context.Context, params *ec2.ReplaceRouteInput, optFns ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error) {
+	m.track("ReplaceRoute", params)
+	if m.ReplaceRouteFn != nil {
+		return m.ReplaceRouteFn(ctx, params, optFns...)
+	}
+	return &ec2.ReplaceRouteOutput{}, nil
+}
+
+type mockLambda struct {
+	InvokeFn func(ctx context.Context, params *awslambda.InvokeInput, optFns ...func(*awslambda.Options)) (*awslambda.InvokeOutput, error)
+	mu       sync.Mutex
+	Calls    []*awslambda.InvokeInput
+}
+
+func (m *mockLambda) Invoke(ctx context.Context, params *awslambda.InvokeInput, optFns ...func(*awslambda.Options)) (*awslambda.InvokeOutput, error) {
+	m.mu.Lock()
+	m.Calls = append(m.Calls, params)
+	m.mu.Unlock()
+	if m.InvokeFn != nil {
+		return m.InvokeFn(ctx, params, optFns...)
+	}
+	return &awslambda.InvokeOutput{StatusCode: 202}, nil
 }
 
 // --- Test helper builders ---
