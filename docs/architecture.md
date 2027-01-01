@@ -162,11 +162,11 @@ The Lambda tags each NAT instance with a `ConfigVersion` hash derived from AMI, 
 When the reconciler detects an active NAT with an outdated `ConfigVersion`, it performs a **make-before-break (blue/green)** replacement:
 
 1. **Event 1**: Outdated NAT running on slot `a` → launch replacement NAT on idle slot `b` while slot `a` continues serving traffic.
-2. **Event 2**: Replacement NAT on slot `b` reaches `running` → attach a fresh EIP, wait for OS/SNAT boot warmup, atomically switch `0.0.0.0/0` in the private route table via `ec2:ReplaceRoute` to slot `b`'s private ENI, then terminate the old slot `a` NAT and release its EIP.
+2. **Event 2**: Replacement NAT on slot `b` reaches `running` → attach a fresh EIP, poll the instance's Nitro serial console via `ec2:GetConsoleOutput(Latest=true)` until `snat.sh` / `snat.service` reports SNAT readiness (`NAT_ZERO_SNAT_READY` or systemd `Finished snat.service`, plus a brief 3s EIP propagation settle if the EIP was just attached), atomically switch `0.0.0.0/0` in the private route table via `ec2:ReplaceRoute` to slot `b`'s private ENI, then terminate the old slot `a` NAT and release its EIP.
 
 Make-before-break cutover eliminates the 30–60s blackout for **new connections** (0 ms outage); pre-existing long-lived TCP sessions must reconnect because the replacement NAT uses a new EIP and fresh conntrack table.
 
-If the replacement fails to launch (e.g., `InsufficientInstanceCapacity`) or `ReplaceRoute` fails, the old NAT stays active with zero outage. Stopped/idle outdated NATs are terminated directly without launching a dual slot.
+If the replacement fails to launch (e.g., `InsufficientInstanceCapacity`), reports SNAT failure on console (`NAT_ZERO_SNAT_FAILED` / `Failed to start snat.service`), fails to report readiness before the timeout (`CUTOVER_READINESS_TIMEOUT_SECONDS`, default 60s), or `ReplaceRoute` fails, the old NAT stays active and routed with zero outage. Rolling back config to match the actively routed NAT skips console readiness checks and cleanly retires the failed replacement. Stopped/idle outdated NATs are terminated directly without launching a dual slot.
 
 ## Reliability
 

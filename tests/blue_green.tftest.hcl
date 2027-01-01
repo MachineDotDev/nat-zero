@@ -113,6 +113,16 @@ run "creates_dual_slot_enis_and_launch_templates" {
   }
 
   assert {
+    condition = anytrue([
+      for stmt in jsondecode(aws_iam_role_policy.lambda_iam_policy.policy).Statement :
+      contains(try(tolist(stmt.Action), [tostring(stmt.Action)], []), "ec2:GetConsoleOutput") &&
+      stmt.Resource == "arn:*:ec2:*:*:instance/*" &&
+      try(stmt.Condition.StringEquals["ec2:ResourceTag/nat-zero:managed"], null) == "true"
+    ])
+    error_message = "Lambda IAM policy must allow ec2:GetConsoleOutput scoped to NAT instances by ec2:ResourceTag/nat-zero:managed=true"
+  }
+
+  assert {
     condition     = length(output.nat_public_eni_ids_b) == 2 && length(output.nat_private_eni_ids_b) == 2 && length(output.launch_template_ids_b) == 2
     error_message = "module must expose slot-b ENIs and launch templates"
   }

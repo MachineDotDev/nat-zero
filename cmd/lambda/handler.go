@@ -33,9 +33,15 @@ type Handler struct {
 	AlwaysOnAZs map[string]bool
 	// RouteTableByAZ maps each AZ to its private route table ID for blue/green cutover.
 	RouteTableByAZ map[string]string
-	// CutoverWarmup waits for a replacement NAT to finish OS/SNAT boot before
-	// switching the route table away from the running outdated NAT.
-	CutoverWarmup time.Duration
+	// CutoverReadinessTimeout bounds how long after LaunchTime the reconciler
+	// polls ec2:GetConsoleOutput for SNAT readiness before deferring cutover.
+	CutoverReadinessTimeout time.Duration
+	// CutoverPollInterval controls how often ec2:GetConsoleOutput is polled
+	// while waiting for a replacement NAT to report SNAT readiness.
+	CutoverPollInterval time.Duration
+	// CutoverEIPSettle waits briefly after a fresh EIP attachment before
+	// ReplaceRoute so the VPC dataplane propagates the new EIP mapping.
+	CutoverEIPSettle time.Duration
 	// DefaultInstanceType is the primary instance type for AZs without an
 	// override when InstanceTypes is empty.
 	DefaultInstanceType string
@@ -310,17 +316,24 @@ func (h *Handler) reconcileReplacement(
 			log.Printf("Starting stopped replacement NAT %s in %s", newNAT.InstanceID, az)
 			return h.startNAT(ctx, az, newNAT)
 		case "running":
+			var eipAttachedAt time.Time
 			if !natHasEIP(newNAT) {
 				log.Printf("Allocating EIP for replacement NAT %s in %s", newNAT.InstanceID, az)
 				if !h.allocateAndAttachEIP(ctx, newNAT, az) {
 					return fmt.Errorf("failed to attach EIP to replacement NAT %s in %s", newNAT.InstanceID, az)
 				}
+				eipAttachedAt = time.Now()
 			}
-			// Wait for OS/SNAT boot while oldNAT continues serving live traffic.
-			if err := h.waitForNATWarmup(ctx, newNAT); err != nil {
-				log.Printf("Warmup deferred for %s (%v); keeping outdated NAT %s active",
-					newNAT.InstanceID, err, oldNAT.InstanceID)
-				return err
+			// Verify the replacement NAT completed SNAT setup on its serial
+			// console while oldNAT continues serving live traffic. Skip when
+			// newNAT is already the active route target (e.g. config rollback
+			// retiring an unrouted failed replacement).
+			if !h.isActivelyRouted(ctx, az, newNAT) {
+				if err := h.waitForNATReady(ctx, newNAT, eipAttachedAt); err != nil {
+					log.Printf("Readiness check failed for %s (%v); keeping outdated NAT %s active",
+						newNAT.InstanceID, err, oldNAT.InstanceID)
+					return err
+				}
 			}
 			if !h.ensureRouteToNAT(ctx, az, newNAT) {
 				log.Printf("Route cutover to %s failed; keeping outdated NAT %s active",

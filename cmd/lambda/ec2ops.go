@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -609,31 +612,316 @@ func (h *Handler) ensureRouteToNAT(ctx context.Context, az string, nat *Instance
 	return true
 }
 
-// waitForNATWarmup waits until the replacement NAT has had enough boot time
-// for snat.service to finish configuring IP forwarding and iptables before
-// traffic is cut over. Returns an error instead of bypassing warmup if the
-// Lambda deadline is too close to finish safely.
-func (h *Handler) waitForNATWarmup(ctx context.Context, nat *Instance) error {
-	if h.CutoverWarmup <= 0 {
+func (h *Handler) isActivelyRouted(ctx context.Context, az string, nat *Instance) bool {
+	rtbID := h.RouteTableByAZ[az]
+	if rtbID == "" || nat == nil {
+		return false
+	}
+	privENI := getPrivateENI(nat)
+	if privENI == nil {
+		return false
+	}
+	currentENI, active := h.activeRouteENI(ctx, rtbID)
+	return active && strings.EqualFold(currentENI, aws.ToString(privENI.NetworkInterfaceId))
+}
+
+// --- Serial console SNAT readiness check ---
+
+type consoleReadiness int
+
+const (
+	consoleReadinessPending consoleReadiness = iota
+	consoleReadinessReady
+	consoleReadinessFailed
+)
+
+const (
+	snatReadySentinel      = "NAT_ZERO_SNAT_READY"
+	snatFailedSentinel     = "NAT_ZERO_SNAT_FAILED"
+	snatServiceUnitName    = "snat.service"
+	snatServiceDescription = "Configure deterministic IPv4 SNAT for NAT instance"
+)
+
+var (
+	ansiEscapeRe = regexp.MustCompile(`\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])`)
+	sentinelTSRe = regexp.MustCompile(`\bts=(\d+)\b`)
+)
+
+func isSNATServiceLine(line string) bool {
+	return strings.Contains(line, snatServiceUnitName) ||
+		strings.Contains(line, snatServiceDescription)
+}
+
+func isBootBoundaryLine(line string) bool {
+	return strings.Contains(line, "EFI stub:") ||
+		strings.Contains(line, "Booting Linux on physical CPU") ||
+		strings.Contains(line, "Linux version ") ||
+		strings.Contains(line, "Welcome to Amazon Linux") ||
+		(isSNATServiceLine(line) && strings.Contains(line, "Starting "))
+}
+
+func parseSentinelTimestamp(line string) (time.Time, bool) {
+	m := sentinelTSRe.FindStringSubmatch(line)
+	if len(m) < 2 {
+		return time.Time{}, false
+	}
+	secs, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || secs <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(secs, 0).UTC(), true
+}
+
+// parseConsoleReadiness scans decoded EC2 serial console output for SNAT
+// readiness or failure markers from the current boot. Any new kernel/OS boot
+// boundary resets prior-boot markers, and sentinel lines carrying ts=<unix>
+// older than launchTime (minus clock-skew tolerance) are ignored.
+func parseConsoleReadiness(raw string, launchTime time.Time) (consoleReadiness, string) {
+	const sentinelSkewTolerance = 10 * time.Second
+	cleaned := strings.ReplaceAll(ansiEscapeRe.ReplaceAllString(raw, ""), "\r", "")
+	status := consoleReadinessPending
+	matchedLine := ""
+	for _, line := range strings.Split(cleaned, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if isBootBoundaryLine(trimmed) {
+			status = consoleReadinessPending
+			matchedLine = ""
+			continue
+		}
+		switch {
+		case strings.Contains(trimmed, snatReadySentinel):
+			if ts, ok := parseSentinelTimestamp(trimmed); ok && !launchTime.IsZero() &&
+				ts.Before(launchTime.Add(-sentinelSkewTolerance)) {
+				continue
+			}
+			status = consoleReadinessReady
+			matchedLine = trimmed
+		case strings.Contains(trimmed, snatFailedSentinel):
+			if ts, ok := parseSentinelTimestamp(trimmed); ok && !launchTime.IsZero() &&
+				ts.Before(launchTime.Add(-sentinelSkewTolerance)) {
+				continue
+			}
+			status = consoleReadinessFailed
+			matchedLine = trimmed
+		case isSNATServiceLine(trimmed) && strings.Contains(trimmed, "Finished "):
+			if status != consoleReadinessReady {
+				matchedLine = trimmed
+			}
+			status = consoleReadinessReady
+		case isSNATServiceLine(trimmed) &&
+			(strings.Contains(trimmed, "Failed to start ") || strings.Contains(trimmed, "Failed with result")):
+			status = consoleReadinessFailed
+			matchedLine = trimmed
+		}
+	}
+	return status, matchedLine
+}
+
+func isLatestConsoleUnsupported(err error) bool {
+	if isErrCode(err, "UnsupportedOperation") {
+		return true
+	}
+	if isErrCode(err, "InvalidParameterValue") && strings.Contains(strings.ToLower(err.Error()), "latest") {
+		return true
+	}
+	return false
+}
+
+func isPermanentConsoleError(err error) bool {
+	return isErrCode(err, "UnauthorizedOperation") ||
+		isErrCode(err, "AuthFailure") ||
+		isErrCode(err, "InvalidInstanceID.NotFound") ||
+		isErrCode(err, "InvalidInstanceID.Malformed")
+}
+
+func consoleSummary(decoded string, ts *time.Time) string {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(ansiEscapeRe.ReplaceAllString(decoded, ""), "\r", ""))
+	tsStr := "none"
+	if ts != nil {
+		tsStr = ts.UTC().Format(time.RFC3339)
+	}
+	if cleaned == "" {
+		return fmt.Sprintf("bytes=0 timestamp=%s", tsStr)
+	}
+	const maxTail = 300
+	tail := cleaned
+	if len(tail) > maxTail {
+		tail = tail[len(tail)-maxTail:]
+	}
+	return fmt.Sprintf("bytes=%d timestamp=%s tail=%q", len(cleaned), tsStr, tail)
+}
+
+func (h *Handler) checkNATConsoleReadiness(
+	ctx context.Context,
+	nat *Instance,
+	useLatest bool,
+) (consoleReadiness, string, string, bool, error) {
+	resp, err := h.EC2.GetConsoleOutput(ctx, &ec2.GetConsoleOutputInput{
+		InstanceId: aws.String(nat.InstanceID),
+		Latest:     aws.Bool(useLatest),
+	})
+	if err != nil && useLatest && isLatestConsoleUnsupported(err) {
+		log.Printf("GetConsoleOutput Latest=true unsupported for %s, falling back to buffered console output", nat.InstanceID)
+		useLatest = false
+		resp, err = h.EC2.GetConsoleOutput(ctx, &ec2.GetConsoleOutputInput{
+			InstanceId: aws.String(nat.InstanceID),
+			Latest:     aws.Bool(false),
+		})
+	}
+	if err != nil {
+		return consoleReadinessPending, "", "", useLatest, err
+	}
+
+	rawB64 := strings.TrimSpace(aws.ToString(resp.Output))
+	if rawB64 == "" {
+		return consoleReadinessPending, "", consoleSummary("", resp.Timestamp), useLatest, nil
+	}
+
+	// Ignore stale console buffers updated before the current launch (e.g. a
+	// stopped/restarted instance before Nitro flushes fresh boot output).
+	if !nat.LaunchTime.IsZero() && resp.Timestamp != nil &&
+		resp.Timestamp.Before(nat.LaunchTime.Add(-5*time.Second)) {
+		log.Printf("Ignoring stale console output for %s (timestamp=%s before launch=%s)",
+			nat.InstanceID, resp.Timestamp.UTC().Format(time.RFC3339), nat.LaunchTime.UTC().Format(time.RFC3339))
+		return consoleReadinessPending, "", consoleSummary("", resp.Timestamp), useLatest, nil
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(rawB64)
+	if err != nil {
+		log.Printf("Warning: failed to decode console output for %s: %v", nat.InstanceID, err)
+		return consoleReadinessPending, "", "", useLatest, nil
+	}
+
+	decodedStr := string(decoded)
+	status, line := parseConsoleReadiness(decodedStr, nat.LaunchTime)
+	return status, line, consoleSummary(decodedStr, resp.Timestamp), useLatest, nil
+}
+
+// waitForNATReady polls ec2:GetConsoleOutput until the replacement NAT proves
+// SNAT readiness on its serial console, reports an explicit SNAT failure, or
+// hits the readiness timeout / Lambda deadline buffer. Fails closed so a slow
+// or broken replacement never triggers ReplaceRoute or terminates oldNAT.
+func (h *Handler) waitForNATReady(ctx context.Context, nat *Instance, eipAttachedAt time.Time) error {
+	defer timed("wait_for_nat_ready")()
+
+	const deadlineBuffer = 15 * time.Second
+
+	pollInterval := h.CutoverPollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultCutoverPollInterval
+	}
+
+	readinessTimeout := h.CutoverReadinessTimeout
+	if readinessTimeout <= 0 {
+		readinessTimeout = defaultCutoverReadinessTimeout
+	}
+
+	var waitUntil time.Time
+	if !nat.LaunchTime.IsZero() {
+		waitUntil = nat.LaunchTime.Add(readinessTimeout)
+	} else {
+		waitUntil = time.Now().Add(readinessTimeout)
+	}
+
+	useLatest := true
+	var lastAPIErr error
+	lastSummary := ""
+	loggedWaiting := false
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("context cancelled waiting for NAT %s readiness: %w", nat.InstanceID, err)
+		}
+
+		status, matchedLine, summary, nextUseLatest, err := h.checkNATConsoleReadiness(ctx, nat, useLatest)
+		useLatest = nextUseLatest
+		if summary != "" {
+			lastSummary = summary
+		}
+		if err != nil {
+			if isPermanentConsoleError(err) {
+				return fmt.Errorf("console readiness check failed permanently for %s: %w", nat.InstanceID, err)
+			}
+			lastAPIErr = err
+			log.Printf("Transient GetConsoleOutput error for %s: %v", nat.InstanceID, err)
+		} else {
+			lastAPIErr = nil
+			switch status {
+			case consoleReadinessReady:
+				log.Printf("Replacement NAT %s reported SNAT ready on console: %s", nat.InstanceID, matchedLine)
+				return h.waitForEIPSettle(ctx, nat, eipAttachedAt, deadlineBuffer)
+			case consoleReadinessFailed:
+				return fmt.Errorf("replacement NAT %s reported SNAT failure on console: %s", nat.InstanceID, matchedLine)
+			}
+		}
+
+		now := time.Now()
+		remaining := time.Duration(0)
+		if !waitUntil.IsZero() {
+			remaining = waitUntil.Sub(now)
+		}
+		if remaining <= 0 {
+			if lastAPIErr != nil {
+				return fmt.Errorf("NAT %s failed console readiness check: %w", nat.InstanceID, lastAPIErr)
+			}
+			if lastSummary != "" {
+				log.Printf("Last console output snapshot for %s: %s", nat.InstanceID, lastSummary)
+			}
+			return fmt.Errorf("NAT %s did not report SNAT readiness on console within %s",
+				nat.InstanceID, readinessTimeout)
+		}
+
+		sleepFor := pollInterval
+		if remaining < sleepFor {
+			sleepFor = remaining
+		}
+
+		if deadline, ok := ctx.Deadline(); ok {
+			maxWait := time.Until(deadline) - deadlineBuffer
+			if maxWait <= 0 {
+				return fmt.Errorf("insufficient Lambda time remaining (%s) to finish console readiness check for %s",
+					time.Until(deadline).Round(time.Millisecond), nat.InstanceID)
+			}
+			if maxWait < sleepFor {
+				sleepFor = maxWait
+			}
+		}
+
+		if !loggedWaiting {
+			log.Printf("Polling EC2 serial console for replacement NAT %s SNAT readiness (up to %s remaining)",
+				nat.InstanceID, remaining.Round(time.Millisecond))
+			loggedWaiting = true
+		}
+
+		timer := time.NewTimer(sleepFor)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("context cancelled waiting for NAT %s readiness: %w", nat.InstanceID, ctx.Err())
+		}
+	}
+}
+
+func (h *Handler) waitForEIPSettle(ctx context.Context, nat *Instance, eipAttachedAt time.Time, deadlineBuffer time.Duration) error {
+	if eipAttachedAt.IsZero() || h.CutoverEIPSettle <= 0 {
 		return nil
 	}
-	remaining := h.CutoverWarmup
-	if !nat.LaunchTime.IsZero() {
-		elapsed := time.Since(nat.LaunchTime)
-		remaining = h.CutoverWarmup - elapsed
-	}
+	remaining := h.CutoverEIPSettle - time.Since(eipAttachedAt)
 	if remaining <= 0 {
 		return nil
 	}
-	const deadlineBuffer = 15 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
 		maxWait := time.Until(deadline) - deadlineBuffer
 		if maxWait < remaining {
-			return fmt.Errorf("insufficient Lambda time remaining (%s) to finish %s warmup for %s",
+			return fmt.Errorf("insufficient Lambda time remaining (%s) to finish %s EIP settle for %s",
 				maxWait.Round(time.Millisecond), remaining.Round(time.Millisecond), nat.InstanceID)
 		}
 	}
-	log.Printf("Waiting %s for replacement NAT %s to finish boot/SNAT warmup before route cutover",
+	log.Printf("Waiting %s for EIP propagation on replacement NAT %s before route cutover",
 		remaining.Round(time.Millisecond), nat.InstanceID)
 	timer := time.NewTimer(remaining)
 	defer timer.Stop()
@@ -641,7 +929,7 @@ func (h *Handler) waitForNATWarmup(ctx context.Context, nat *Instance) error {
 	case <-timer.C:
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("context cancelled during warmup for %s: %w", nat.InstanceID, ctx.Err())
+		return fmt.Errorf("context cancelled during EIP settle for %s: %w", nat.InstanceID, ctx.Err())
 	}
 }
 

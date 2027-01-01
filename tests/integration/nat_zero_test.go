@@ -555,6 +555,7 @@ func TestNatZero(t *testing.T) {
 			assert.NotEqual(t, oldSlot, newSlot, "blue/green replacement should switch to alternate NatSlot")
 		}
 		assertRouteTableEntry(t, ec2Client, vpcID, replacementNat)
+		assertLambdaLoggedConsoleReady(t, cwClient, logGroup, newNatID, false)
 
 		// Verify only 1 NAT EIP remains (old NAT's EIP was released).
 		retry.DoWithRetry(t, "single NAT EIP after blue/green", 12, 3*time.Second, func() (string, error) {
@@ -673,6 +674,166 @@ func TestNatZero(t *testing.T) {
 		return
 	}
 
+	// ── Phase 4c: Unhealthy replacement blocked by console health check ─
+	// Attempts a blue/green upgrade to a stock AL2023 AMI (which boots Linux
+	// and reaches EC2 state "running" but has no snat.service and never emits
+	// SNAT readiness on its serial console). Proves the reconciler refuses to
+	// switch 0.0.0.0/0 or terminate the healthy NAT, preserves live egress,
+	// and cleanly retires the failed replacement on rollback.
+
+	if !runPhase("NATUnhealthyReplacementBlocked", func(t *testing.T) {
+		require.NotEmpty(t, activeWorkloadID, "unhealthy replacement phase requires an active workload")
+
+		healthyNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "healthy NAT running with EIP before unhealthy upgrade")
+		healthyNatID := aws.StringValue(healthyNat.InstanceId)
+		healthyNatEIP := natPublicIP(healthyNat)
+		healthySlot := natTagValueByKey(healthyNat, "NatSlot")
+		require.NotEmpty(t, healthyNatID, "healthy NAT should have an instance id")
+		require.NotEmpty(t, healthyNatEIP, "healthy NAT should have a public IP")
+		require.NotEqual(t, amiID, aws.StringValue(healthyNat.ImageId), "healthy NAT must not already be using stock AL2023 AMI")
+
+		t.Logf("Attempting blue/green upgrade to non-SNAT stock AL2023 AMI %s while healthy NAT %s (slot=%s, ip=%s) serves traffic",
+			amiID, healthyNatID, healthySlot, healthyNatEIP)
+
+		applyBadStart := time.Now()
+		opts.Vars["nat_ami_id"] = amiID
+		terraform.Apply(t, opts)
+		record("Terraform apply (unhealthy non-SNAT AMI)", time.Since(applyBadStart))
+
+		// Wait for the unhealthy replacement on the alternate slot to reach
+		// running with an EIP (attached by Lambda before readiness polling).
+		launchBadStart := time.Now()
+		var unhealthyNat *ec2.Instance
+		pokedLaunch := false
+		retry.DoWithRetry(t, "unhealthy replacement NAT running with EIP", 60, 2*time.Second, func() (string, error) {
+			nats := findNATInstancesInState(t, ec2Client, vpcID, []string{"pending", "running"})
+			for _, n := range nats {
+				if aws.StringValue(n.InstanceId) == healthyNatID {
+					continue
+				}
+				if aws.StringValue(n.ImageId) == amiID {
+					if aws.StringValue(n.State.Name) == "running" && natPublicIP(n) != "" {
+						unhealthyNat = n
+						return "OK", nil
+					}
+					return "", fmt.Errorf("unhealthy replacement %s is %s (eip=%q)",
+						aws.StringValue(n.InstanceId), aws.StringValue(n.State.Name), natPublicIP(n))
+				}
+			}
+			if !pokedLaunch && time.Since(launchBadStart) > 10*time.Second {
+				pokedLaunch = true
+				_, _ = invokeLambdaRaw(t, lambdaClient, lambdaName, map[string]string{
+					"instance_id": activeWorkloadID,
+					"state":       "running",
+				})
+			}
+			return "", fmt.Errorf("waiting for unhealthy replacement NAT (%s) to launch", amiID)
+		})
+		record("Wait for unhealthy replacement running with EIP", time.Since(launchBadStart))
+
+		unhealthyNatID := aws.StringValue(unhealthyNat.InstanceId)
+		require.NotEmpty(t, unhealthyNatID)
+		if healthySlot != "" {
+			assert.NotEqual(t, healthySlot, natTagValueByKey(unhealthyNat, "NatSlot"),
+				"unhealthy replacement should launch in alternate NatSlot")
+		}
+
+		// Wait past the 60s readiness window so the initial EventBridge poll
+		// completes and a subsequent reconcile performs a fast single-shot check.
+		waitWindowStart := time.Now()
+		if launchTime := aws.TimeValue(unhealthyNat.LaunchTime); !launchTime.IsZero() {
+			if waitLeft := 65*time.Second - time.Since(launchTime); waitLeft > 0 {
+				t.Logf("Waiting %s for unhealthy NAT %s to pass readiness timeout window...",
+					waitLeft.Round(time.Second), unhealthyNatID)
+				time.Sleep(waitLeft)
+			}
+		} else {
+			time.Sleep(65 * time.Second)
+		}
+		record("Wait for unhealthy readiness timeout window", time.Since(waitWindowStart))
+
+		// Confirm Lambda explicitly rejects cutover for the non-SNAT replacement.
+		errPayload := invokeLambdaExpectError(t, lambdaClient, lambdaName, map[string]string{
+			"instance_id": unhealthyNatID,
+			"state":       "running",
+		})
+		t.Logf("Lambda rejected unhealthy replacement %s as expected: %s", unhealthyNatID, errPayload)
+		assert.Contains(t, strings.ToLower(errPayload), "snat",
+			"Lambda error payload should indicate SNAT readiness failure")
+
+		// Confirm the healthy NAT is still running, owns 0.0.0.0/0, and serves live egress.
+		activeNATs := findNATInstancesInState(t, ec2Client, vpcID, []string{"pending", "running"})
+		var currentHealthy, currentUnhealthy *ec2.Instance
+		for _, n := range activeNATs {
+			switch aws.StringValue(n.InstanceId) {
+			case healthyNatID:
+				currentHealthy = n
+			case unhealthyNatID:
+				currentUnhealthy = n
+			}
+		}
+		require.NotNil(t, currentHealthy, "healthy NAT %s must remain running when replacement fails readiness", healthyNatID)
+		require.Equal(t, "running", aws.StringValue(currentHealthy.State.Name))
+		require.Equal(t, healthyNatEIP, natPublicIP(currentHealthy), "healthy NAT must keep its EIP")
+		require.NotNil(t, currentUnhealthy, "unhealthy NAT %s should stay unrouted rather than thrashing in a recreate loop", unhealthyNatID)
+		assertRouteTableEntry(t, ec2Client, vpcID, currentHealthy)
+
+		wlStart := time.Now()
+		verifyWorkloadID := launchWorkload(t, ec2Client, privateSubnet, amiID, runID, profileName, queueURL)
+		record("Launch workload (verify healthy NAT preserved)", time.Since(wlStart))
+		activeWorkloadID = verifyWorkloadID
+
+		egressStart := time.Now()
+		msg := waitForEgress(t, sqsClient, queueURL, 4*time.Minute)
+		record("Wait for egress via preserved healthy NAT", time.Since(egressStart))
+		require.Equal(t, healthyNatEIP, msg.EgressIP,
+			"workload must continue egressing through healthy NAT EIP after failed replacement")
+
+		// Roll back nat_ami_id to the healthy baseline and verify the reconciler
+		// retires only the failed replacement without disturbing healthyNat.
+		rollbackStart := time.Now()
+		if initialNatAMI != "" {
+			opts.Vars["nat_ami_id"] = initialNatAMI
+		} else {
+			delete(opts.Vars, "nat_ami_id")
+		}
+		terraform.Apply(t, opts)
+		invokeLambda(t, lambdaClient, lambdaName, map[string]string{
+			"instance_id": activeWorkloadID,
+			"state":       "running",
+		})
+		waitForInstanceTerminated(t, ec2Client, unhealthyNatID)
+		record("Rollback unhealthy AMI + retire failed replacement", time.Since(rollbackStart))
+
+		remainingNATs := findNATInstancesInState(t, ec2Client, vpcID, []string{"pending", "running"})
+		require.Len(t, remainingNATs, 1, "only healthy NAT should remain after rollback")
+		require.Equal(t, healthyNatID, aws.StringValue(remainingNATs[0].InstanceId),
+			"healthy NAT must remain active without replacement on rollback")
+		require.Equal(t, healthyNatEIP, natPublicIP(remainingNATs[0]))
+		assertRouteTableEntry(t, ec2Client, vpcID, remainingNATs[0])
+
+		retry.DoWithRetry(t, "single NAT EIP after rollback", 12, 3*time.Second, func() (string, error) {
+			out, err := ec2Client.DescribeAddresses(&ec2.DescribeAddressesInput{
+				Filters: []*ec2.Filter{
+					{Name: aws.String(fmt.Sprintf("tag:%s", natTagKey)),
+						Values: []*string{aws.String(natTagValue)}},
+				},
+			})
+			if err != nil {
+				return "", err
+			}
+			if len(out.Addresses) != 1 {
+				return "", fmt.Errorf("expected 1 NAT EIP after rollback, found %d", len(out.Addresses))
+			}
+			if aws.StringValue(out.Addresses[0].PublicIp) != healthyNatEIP {
+				return "", fmt.Errorf("expected remaining EIP %s, got %s", healthyNatEIP, aws.StringValue(out.Addresses[0].PublicIp))
+			}
+			return "OK", nil
+		})
+	}) {
+		return
+	}
+
 	// ── Phase 5: NAT replacement on AMI update ─────────────────────────
 
 	if !runPhase("NATAMIUpgrade", func(t *testing.T) {
@@ -719,6 +880,7 @@ func TestNatZero(t *testing.T) {
 			assert.NotEqual(t, oldSlot, natTagValueByKey(replacementNat, "NatSlot"), "AMI upgrade should rotate back to the alternate slot")
 		}
 		assertRouteTableEntry(t, ec2Client, vpcID, replacementNat)
+		assertLambdaLoggedConsoleReady(t, cwClient, logGroup, aws.StringValue(replacementNat.InstanceId), true)
 
 		replacementEIP := natPublicIP(replacementNat)
 		require.NotEmpty(t, replacementEIP, "replacement NAT should have a public IP")
@@ -828,13 +990,13 @@ func TestNatZero(t *testing.T) {
 
 // ── Lambda helpers ────────────────────────────────────────────────────────
 
-// invokeLambda calls the nat-zero Lambda with the given payload. Requests log
-// tailing to capture and display the Lambda REPORT line.
-func invokeLambda(t *testing.T, client *lambda.Lambda, funcName string, payload map[string]string) {
+// invokeLambdaRaw calls the nat-zero Lambda with retries on concurrency
+// throttling and returns the raw output without failing on FunctionError.
+func invokeLambdaRaw(t *testing.T, client *lambda.Lambda, funcName string, payload map[string]string) (*lambda.InvokeOutput, error) {
 	t.Helper()
 	body, _ := json.Marshal(payload)
 	var out *lambda.InvokeOutput
-	_, err := retry.DoWithRetryE(t, "lambda invoke", 20, 3*time.Second, func() (string, error) {
+	_, err := retry.DoWithRetryE(t, "lambda invoke", 30, 3*time.Second, func() (string, error) {
 		var invokeErr error
 		out, invokeErr = client.Invoke(&lambda.InvokeInput{
 			FunctionName: aws.String(funcName),
@@ -849,12 +1011,9 @@ func invokeLambda(t *testing.T, client *lambda.Lambda, funcName string, payload 
 		}
 		return "", retry.FatalError{Underlying: invokeErr}
 	})
-	require.NoError(t, err, "Lambda invocation failed")
-	if out.FunctionError != nil {
-		t.Fatalf("Lambda returned error (%s): %s",
-			aws.StringValue(out.FunctionError), string(out.Payload))
+	if err != nil {
+		return nil, err
 	}
-
 	if out.LogResult != nil {
 		logBytes, _ := base64.StdEncoding.DecodeString(aws.StringValue(out.LogResult))
 		for _, line := range strings.Split(string(logBytes), "\n") {
@@ -864,8 +1023,30 @@ func invokeLambda(t *testing.T, client *lambda.Lambda, funcName string, payload 
 			}
 		}
 	}
+	return out, nil
+}
 
+// invokeLambda calls the nat-zero Lambda with the given payload. Requests log
+// tailing to capture and display the Lambda REPORT line.
+func invokeLambda(t *testing.T, client *lambda.Lambda, funcName string, payload map[string]string) {
+	t.Helper()
+	out, err := invokeLambdaRaw(t, client, funcName, payload)
+	require.NoError(t, err, "Lambda invocation failed")
+	if out.FunctionError != nil {
+		t.Fatalf("Lambda returned error (%s): %s",
+			aws.StringValue(out.FunctionError), string(out.Payload))
+	}
 	t.Logf("Lambda invoked: %v", payload)
+}
+
+// invokeLambdaExpectError calls the nat-zero Lambda and asserts that it
+// returns a FunctionError (e.g. refusing cutover on an unhealthy replacement).
+func invokeLambdaExpectError(t *testing.T, client *lambda.Lambda, funcName string, payload map[string]string) string {
+	t.Helper()
+	out, err := invokeLambdaRaw(t, client, funcName, payload)
+	require.NoError(t, err, "Lambda invocation failed")
+	require.NotNil(t, out.FunctionError, "expected Lambda FunctionError, got success payload=%s", string(out.Payload))
+	return string(out.Payload)
 }
 
 func isLambdaConcurrencyThrottle(err error) bool {
@@ -1209,6 +1390,47 @@ func waitForEgress(t *testing.T, client *sqs.SQS, queueURL string, timeout time.
 	}
 	t.Fatalf("timed out waiting for egress message on SQS queue %s", queueURL)
 	return egressMessage{} // unreachable
+}
+
+func assertLambdaLoggedConsoleReady(t *testing.T, cwClient *cloudwatchlogs.CloudWatchLogs, logGroup, instanceID string, requireExplicitSentinel bool) {
+	t.Helper()
+	wantPrefix := fmt.Sprintf("Replacement NAT %s reported SNAT ready on console:", instanceID)
+	var matchedLine string
+	retry.DoWithRetry(t, "Lambda console readiness log", 15, 2*time.Second, func() (string, error) {
+		streams, err := cwClient.DescribeLogStreams(&cloudwatchlogs.DescribeLogStreamsInput{
+			LogGroupName: aws.String(logGroup),
+			OrderBy:      aws.String("LastEventTime"),
+			Descending:   aws.Bool(true),
+			Limit:        aws.Int64(5),
+		})
+		if err != nil {
+			return "", err
+		}
+		for _, stream := range streams.LogStreams {
+			events, err := cwClient.GetLogEvents(&cloudwatchlogs.GetLogEventsInput{
+				LogGroupName:  aws.String(logGroup),
+				LogStreamName: stream.LogStreamName,
+				StartFromHead: aws.Bool(false),
+				Limit:         aws.Int64(200),
+			})
+			if err != nil {
+				continue
+			}
+			for _, e := range events.Events {
+				msg := strings.TrimSpace(aws.StringValue(e.Message))
+				if strings.Contains(msg, wantPrefix) {
+					matchedLine = msg
+					return "OK", nil
+				}
+			}
+		}
+		return "", fmt.Errorf("Lambda log %q not yet found in %s", wantPrefix, logGroup)
+	})
+	if requireExplicitSentinel {
+		require.Contains(t, matchedLine, "NAT_ZERO_SNAT_READY",
+			"expected Lambda readiness log for %s to match explicit NAT_ZERO_SNAT_READY sentinel: %s", instanceID, matchedLine)
+	}
+	t.Logf("Confirmed Lambda console readiness log for %s: %s", instanceID, matchedLine)
 }
 
 func assertRouteTableEntry(t *testing.T, c *ec2.EC2, vpcID string, nat *ec2.Instance) {
