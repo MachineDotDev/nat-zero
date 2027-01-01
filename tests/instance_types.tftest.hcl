@@ -61,9 +61,8 @@ run "empty_instance_types_preserves_legacy_behavior" {
   assert {
     condition = anytrue([
       for stmt in jsondecode(aws_iam_role_policy.lambda_iam_policy.policy).Statement :
-      contains(tolist(stmt.Action), "ec2:ModifyInstanceAttribute") &&
+      contains(try(tolist(stmt.Action), [tostring(stmt.Action)], []), "ec2:ModifyInstanceAttribute") &&
       try(stmt.Condition.StringEquals["ec2:ResourceTag/nat-zero:managed"], null) == "true"
-      if can(tolist(stmt.Action))
     ])
     error_message = "Lambda IAM policy must allow ec2:ModifyInstanceAttribute scoped to nat-zero:managed=true"
   }
@@ -72,12 +71,12 @@ run "empty_instance_types_preserves_legacy_behavior" {
     condition = (
       anytrue([
         for stmt in jsondecode(aws_iam_role_policy.lambda_iam_policy.policy).Statement :
-        can(tolist(stmt.Action)) && contains(tolist(stmt.Action), "ec2:CreateTags")
+        contains(try(tolist(stmt.Action), [tostring(stmt.Action)], []), "ec2:CreateTags")
       ]) &&
       alltrue([
         for stmt in jsondecode(aws_iam_role_policy.lambda_iam_policy.policy).Statement :
-        toset(try(stmt.Condition.StringEquals["ec2:CreateAction"], [])) == toset(["RunInstances", "AllocateAddress"])
-        if can(tolist(stmt.Action)) && contains(tolist(stmt.Action), "ec2:CreateTags")
+        toset(try(tolist(stmt.Condition.StringEquals["ec2:CreateAction"]), [tostring(stmt.Condition.StringEquals["ec2:CreateAction"])], [])) == toset(["RunInstances", "AllocateAddress"])
+        if contains(try(tolist(stmt.Action), [tostring(stmt.Action)], []), "ec2:CreateTags")
       ])
     )
     error_message = "ec2:CreateTags must exist and be restricted by ec2:CreateAction to RunInstances and AllocateAddress"
