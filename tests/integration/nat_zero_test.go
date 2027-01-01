@@ -3,6 +3,7 @@ package test
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -868,14 +869,16 @@ func invokeLambda(t *testing.T, client *lambda.Lambda, funcName string, payload 
 }
 
 func isLambdaConcurrencyThrottle(err error) bool {
+	var tooMany *lambda.TooManyRequestsException
+	if errors.As(err, &tooMany) {
+		return aws.StringValue(tooMany.Reason) == "ReservedFunctionConcurrentInvocationLimitExceeded" ||
+			strings.Contains(err.Error(), "ReservedFunctionConcurrentInvocationLimitExceeded")
+	}
 	awsErr, ok := err.(awserr.Error)
-	if !ok {
+	if !ok || awsErr.Code() != "TooManyRequestsException" {
 		return false
 	}
-	if awsErr.Code() != "TooManyRequestsException" {
-		return false
-	}
-	return strings.Contains(awsErr.Message(), "ReservedFunctionConcurrentInvocationLimitExceeded")
+	return strings.Contains(err.Error(), "ReservedFunctionConcurrentInvocationLimitExceeded")
 }
 
 // dumpLambdaLogs prints recent Lambda CloudWatch log events for post-mortem debugging.
