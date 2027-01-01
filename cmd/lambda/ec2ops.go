@@ -656,8 +656,11 @@ func isBootBoundaryLine(line string) bool {
 	return strings.Contains(line, "EFI stub:") ||
 		strings.Contains(line, "Booting Linux on physical CPU") ||
 		strings.Contains(line, "Linux version ") ||
-		strings.Contains(line, "Welcome to Amazon Linux") ||
-		(isSNATServiceLine(line) && strings.Contains(line, "Starting "))
+		strings.Contains(line, "Welcome to Amazon Linux")
+}
+
+func isSNATServiceStartLine(line string) bool {
+	return isSNATServiceLine(line) && strings.Contains(line, "Starting ")
 }
 
 func parseSentinelTimestamp(line string) (time.Time, bool) {
@@ -674,8 +677,11 @@ func parseSentinelTimestamp(line string) (time.Time, bool) {
 
 // parseConsoleReadiness scans decoded EC2 serial console output for SNAT
 // readiness or failure markers from the current boot. Any new kernel/OS boot
-// boundary resets prior-boot markers, and sentinel lines carrying ts=<unix>
-// older than launchTime (minus clock-skew tolerance) are ignored.
+// boundary resets prior-boot markers, a service restart clears a prior ready
+// marker without clearing an established failure, and sentinel lines carrying
+// ts=<unix> older than launchTime (minus clock-skew tolerance) are ignored.
+// Once a current-boot failure is recorded, later ready/finished lines cannot
+// overwrite it (fail-closed) until a recognized kernel/OS boot boundary occurs.
 func parseConsoleReadiness(raw string, launchTime time.Time) (consoleReadiness, string) {
 	const sentinelSkewTolerance = 10 * time.Second
 	cleaned := strings.ReplaceAll(ansiEscapeRe.ReplaceAllString(raw, ""), "\r", "")
@@ -691,8 +697,18 @@ func parseConsoleReadiness(raw string, launchTime time.Time) (consoleReadiness, 
 			matchedLine = ""
 			continue
 		}
+		if isSNATServiceStartLine(trimmed) {
+			if status != consoleReadinessFailed {
+				status = consoleReadinessPending
+				matchedLine = ""
+			}
+			continue
+		}
 		switch {
 		case strings.Contains(trimmed, snatReadySentinel):
+			if status == consoleReadinessFailed {
+				continue
+			}
 			if ts, ok := parseSentinelTimestamp(trimmed); ok && !launchTime.IsZero() &&
 				ts.Before(launchTime.Add(-sentinelSkewTolerance)) {
 				continue
@@ -707,6 +723,9 @@ func parseConsoleReadiness(raw string, launchTime time.Time) (consoleReadiness, 
 			status = consoleReadinessFailed
 			matchedLine = trimmed
 		case isSNATServiceLine(trimmed) && strings.Contains(trimmed, "Finished "):
+			if status == consoleReadinessFailed {
+				continue
+			}
 			if status != consoleReadinessReady {
 				matchedLine = trimmed
 			}

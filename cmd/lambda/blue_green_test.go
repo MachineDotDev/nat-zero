@@ -942,6 +942,20 @@ func TestParseConsoleReadiness(t *testing.T) {
 			wantSubstr: "boot_id=new-boot",
 		},
 		{
+			name:       "current boot failure is not overwritten by later ready or retry in same boot",
+			raw:        "NAT_ZERO_SNAT_FAILED ts=1700000112 exit_code=1\n         Starting snat.service - Configure deterministic IPv4 SNAT for NAT instance...\nNAT_ZERO_SNAT_READY ts=1700000115 boot_id=same-boot public=ens5 private=ens6\n[  OK  ] Finished snat.service - Configure deterministic IPv4 SNAT for NAT instance.\n",
+			launchTime: launchTime,
+			wantStatus: consoleReadinessFailed,
+			wantSubstr: "NAT_ZERO_SNAT_FAILED",
+		},
+		{
+			name:       "prior boot failure is cleared by kernel boot boundary",
+			raw:        "NAT_ZERO_SNAT_FAILED ts=1700000010 exit_code=1\n[    0.000000] Booting Linux on physical CPU 0x0\nNAT_ZERO_SNAT_READY ts=1700000114 boot_id=new-boot public=ens34 private=ens35\n",
+			launchTime: launchTime,
+			wantStatus: consoleReadinessReady,
+			wantSubstr: "boot_id=new-boot",
+		},
+		{
 			name:       "stock AL2023 without snat.service stays pending",
 			raw:        "[  OK  ] Reached target multi-user.target - Multi-User System.\nAmazon Linux 2023\nip-10-0-1-10 login: \n",
 			launchTime: launchTime,
