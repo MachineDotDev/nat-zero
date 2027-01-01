@@ -92,7 +92,8 @@ Per AZ, per month. us-east-1 on-demand prices. Includes the [$3.60/month public 
 | t4g.micro | Up to 5 Gbps | $6.13 | $3.07 |
 | t4g.small | Up to 5 Gbps | $12.26 | $6.13 |
 | c7gn.medium | Up to 25 Gbps | $45.55 | $22.78 |
+| c8gn.medium | Up to 25 Gbps | $43.29 | $21.64 |
 
 Spot pricing typically offers 60-70% savings. Use `market_type = "spot"`.
 
-**t4g.nano** handles typical dev/staging traffic. Instance type does not affect startup time — the bottleneck is EC2 lifecycle, not CPU.
+**t4g.nano** handles typical dev/staging traffic. Instance type does not affect startup time — the bottleneck is EC2 lifecycle, not CPU. The published ARM64 AMI resolves public/private interfaces by EC2 device index and is integration-tested across Graviton2/3/4 and Nitro generations (`t4g`, `c7g`, `c7gn`, `c8g`, `c8gn`).
