@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0](https://github.com/MachineDotDev/nat-zero/compare/v0.7.0...v0.8.0) (2027-01-01)
+
+
+### Features
+
+* promote nat-zero AMI nat-zero-al2023-minimal-arm64-20261230-063541 and test c8gn.medium ([#88](https://github.com/MachineDotDev/nat-zero/issues/88)) ([e834c36](https://github.com/MachineDotDev/nat-zero/commit/e834c36ed954bebfcffb16daec37887ee1b119c5))
+
+
+### Bug Fixes
+
+* **ami:** remove disabled me-south-1 from Packer copy regions ([#87](https://github.com/MachineDotDev/nat-zero/issues/87)) ([b0c913a](https://github.com/MachineDotDev/nat-zero/commit/b0c913a37bfe952bb8cc9cc34aa88388e2be559c))
+* **ami:** resolve SNAT interfaces by EC2 device index ([#85](https://github.com/MachineDotDev/nat-zero/issues/85)) ([29594ac](https://github.com/MachineDotDev/nat-zero/commit/29594ac79f9509c7858e77b3d0c495bf259394c9))
+
 ## [0.7.0](https://github.com/MachineDotDev/nat-zero/compare/v0.6.0...v0.7.0) (2026-12-21)
 
 
