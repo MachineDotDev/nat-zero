@@ -41,14 +41,20 @@ The test uses [Terratest](https://terratest.gruntwork.io/) with a single `terraf
 3. Wait for NAT running with new EIP
 4. Verify connectivity
 
-### Phase 4: AMI Replacement
+### Phase 4: Blue/Green Instance-Type Cutover
+
+1. Launch a continuous-probe workload polling `https://checkip.amazonaws.com` every ~250 ms
+2. Reapply the fixture with a different `nat_instance_type` (e.g., `c8gn.medium` → `c7g.medium`)
+3. Trigger reconciliation while continuous traffic is streaming through the old NAT
+4. Verify the replacement NAT comes up on the alternate `NatSlot` (`a` ↔ `b`), `0.0.0.0/0` switches to its private ENI, the old NAT terminates and its EIP is released, and the probe reports zero or minimal traffic loss (`<= 2` consecutive failed probes / `<= 5000 ms` max gap)
+
+### Phase 5: AMI Replacement
 
 1. Reapply the fixture with `NAT_ZERO_TEST_UPDATED_NAT_AMI_ID`
 2. Trigger reconciliation while a workload is active
-3. Verify the old NAT instance is terminated
-4. Verify the replacement NAT comes up on the new AMI and handles egress correctly
+3. Verify the replacement NAT rotates to the alternate `NatSlot` on the new AMI and handles egress correctly
 
-### Phase 5: Cleanup Action
+### Phase 6: Cleanup Action
 
 1. Invoke Lambda with `{action: "cleanup"}`
 2. Verify all NAT instances terminated and EIPs released

@@ -16,18 +16,33 @@ output "nat_security_group_ids" {
 }
 
 output "nat_public_eni_ids" {
-  description = "Public ENI IDs for NAT instances (one per AZ)"
+  description = "Slot-a public ENI IDs for NAT instances (one per AZ)"
   value       = aws_network_interface.nat_public_network_interface[*].id
 }
 
+output "nat_public_eni_ids_b" {
+  description = "Slot-b public ENI IDs for blue/green NAT replacement (one per AZ)"
+  value       = aws_network_interface.nat_public_network_interface_b[*].id
+}
+
 output "nat_private_eni_ids" {
-  description = "Private ENI IDs for NAT instances (one per AZ)"
+  description = "Slot-a private ENI IDs for NAT instances (one per AZ). Active routes rotate between slot a and slot b via ec2:ReplaceRoute on var.private_route_table_ids."
   value       = aws_network_interface.nat_private_network_interface[*].id
 }
 
+output "nat_private_eni_ids_b" {
+  description = "Slot-b private ENI IDs for blue/green NAT replacement (one per AZ)"
+  value       = aws_network_interface.nat_private_network_interface_b[*].id
+}
+
 output "launch_template_ids" {
-  description = "Launch template IDs for NAT instances (one per AZ)"
+  description = "Slot-a launch template IDs for NAT instances (one per AZ)"
   value       = aws_launch_template.nat_launch_template[*].id
+}
+
+output "launch_template_ids_b" {
+  description = "Slot-b launch template IDs for blue/green NAT replacement (one per AZ)"
+  value       = aws_launch_template.nat_launch_template_b[*].id
 }
 
 output "eventbridge_rule_arn" {
