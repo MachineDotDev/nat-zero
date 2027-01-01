@@ -2,7 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"time"
+
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 )
 
 // Event is the Lambda input payload.
@@ -23,6 +28,11 @@ type Handler struct {
 	ConfigVersion  string
 	// AlwaysOnAZs keeps the NAT running in these AZs even with no workloads.
 	AlwaysOnAZs map[string]bool
+	// RouteTableByAZ maps each AZ to its private route table ID for blue/green cutover.
+	RouteTableByAZ map[string]string
+	// CutoverWarmup waits for a replacement NAT to finish OS/SNAT boot before
+	// switching the route table away from the running outdated NAT.
+	CutoverWarmup time.Duration
 }
 
 // HandleRequest is the Lambda entry point.
@@ -41,8 +51,7 @@ func (h *Handler) handle(ctx context.Context, event Event) error {
 		// Sent by Terraform when always_on_azs changes: no EC2 event would
 		// otherwise start an always-on NAT in an AZ with no workloads.
 		log.Println("Running sweep of all AZs")
-		h.sweepAllAZs(ctx)
-		return nil
+		return h.sweepAllAZs(ctx)
 	}
 
 	log.Printf("instance=%s state=%s", event.InstanceID, event.State)
@@ -54,12 +63,10 @@ func (h *Handler) handle(ctx context.Context, event Event) error {
 	}
 	if az == "" {
 		// Instance gone from API or wrong VPC/ignored — sweep all AZs.
-		h.sweepAllAZs(ctx)
-		return nil
+		return h.sweepAllAZs(ctx)
 	}
 
-	h.reconcile(ctx, az, vpc, event, triggerInst)
-	return nil
+	return h.reconcile(ctx, az, vpc, event, triggerInst)
 }
 
 // resolveAZ looks up the trigger instance to determine which AZ to reconcile.
@@ -81,18 +88,21 @@ func (h *Handler) resolveAZ(ctx context.Context, instanceID string) (*Instance, 
 }
 
 // sweepAllAZs reconciles every AZ that has a launch template configured.
-func (h *Handler) sweepAllAZs(ctx context.Context) {
+func (h *Handler) sweepAllAZs(ctx context.Context) error {
 	defer timed("sweep_all_azs")()
 	azs := h.findConfiguredAZs(ctx)
+	var errs []error
 	for _, az := range azs {
-		h.reconcile(ctx, az, h.TargetVPC, Event{}, nil)
+		if err := h.reconcile(ctx, az, h.TargetVPC, Event{}, nil); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
-// reconcile observes the current state of workloads, NAT, and EIPs in an AZ,
-// then takes at most one mutating action to converge toward the desired state.
-// triggerInst is the instance that triggered this reconcile (from resolveAZ).
-func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, triggerInst *Instance) {
+// reconcile observes the current state of workloads, NATs, and EIPs in an AZ,
+// then takes the next convergence step toward desired state.
+func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, triggerInst *Instance) error {
 	defer timed("reconcile")()
 
 	workloads := h.findWorkloads(ctx, az, vpc)
@@ -119,84 +129,222 @@ func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, tr
 		}
 	}
 
-	needNAT := len(workloads) > 0 || h.AlwaysOnAZs[az]
-
-	// --- Duplicate NAT cleanup (before anything else) ---
-	if len(nats) > 1 {
-		nats = h.terminateDuplicateNATs(ctx, nats)
-	}
-
-	var nat *Instance
-	if len(nats) > 0 {
-		nat = nats[0]
-		// Trust event state over EC2 API for trigger instance
-		if nat.InstanceID == event.InstanceID {
-			nat.StateName = event.State
+	// Trust event state over EC2 filter lag for the triggering NAT instance.
+	for _, n := range nats {
+		if n.InstanceID == event.InstanceID && event.State != "" {
+			n.StateName = event.State
 		}
 	}
 
-	// --- NAT convergence (one action per invocation) ---
+	needNAT := len(workloads) > 0 || h.AlwaysOnAZs[az]
+
+	// Partition NATs into current-config vs outdated-config so blue/green
+	// replacement can keep an active outdated NAT running until the current
+	// replacement is ready and routed. Exclude outdated NATs already retiring
+	// (shutting-down/terminated) so normal creation runs on their final event.
+	var currentNATs, outdatedNATs []*Instance
+	for _, n := range nats {
+		if h.isCurrentConfig(n) {
+			currentNATs = append(currentNATs, n)
+		} else if n.StateName != "shutting-down" && n.StateName != "terminated" {
+			outdatedNATs = append(outdatedNATs, n)
+		}
+	}
+
 	if needNAT {
+		if len(outdatedNATs) > 0 {
+			return h.reconcileReplacement(ctx, az, vpc, workloads, currentNATs, outdatedNATs, eips)
+		}
+
+		// Steady state: at most one current NAT.
+		if len(currentNATs) > 1 {
+			currentNATs = h.terminateDuplicateNATs(ctx, az, currentNATs)
+		}
+
+		var nat *Instance
+		if len(currentNATs) > 0 {
+			nat = currentNATs[0]
+		}
+
 		if nat == nil || nat.StateName == "shutting-down" || nat.StateName == "terminated" {
 			log.Printf("Creating NAT in %s (workloads=%d)", az, len(workloads))
 			h.createNAT(ctx, az, vpc)
-			return
-		}
-		if !h.isCurrentConfig(nat) {
-			log.Printf("NAT %s has outdated config, terminating for replacement", nat.InstanceID)
-			h.terminateInstance(ctx, nat.InstanceID)
-			return
+			return nil
 		}
 		if nat.StateName == "stopped" {
 			log.Printf("Starting NAT %s", nat.InstanceID)
 			h.startInstance(ctx, nat.InstanceID)
-			return
+			return nil
 		}
 		if nat.StateName == "stopping" {
 			log.Printf("NAT %s is stopping, waiting for next event", nat.InstanceID)
-			return
+			return nil
 		}
-		// nat is pending or running — good
-	} else {
-		if nat != nil && (nat.StateName == "running" || nat.StateName == "pending") {
+
+		// NAT is pending or running.
+		if nat.StateName == "running" {
+			needsEIP := len(eips) == 0 || (getPublicENI(nat) != nil && !natHasEIP(nat))
+			if needsEIP {
+				log.Printf("NAT %s running with no EIP, allocating", nat.InstanceID)
+				if !h.allocateAndAttachEIP(ctx, nat, az) {
+					return nil
+				}
+			}
+			// Self-heal route table if it points to an idle slot (e.g. after spot replacement).
+			if !h.ensureRouteToNAT(ctx, az, nat) {
+				return fmt.Errorf("failed to reconcile route in %s to NAT %s", az, nat.InstanceID)
+			}
+			if len(eips) > 1 {
+				log.Printf("Multiple EIPs (%d) in %s, releasing stale extras", len(eips), az)
+				h.releaseStaleEIPs(ctx, eips, nat)
+				return nil
+			}
+		}
+
+		if nat.StateName == "pending" {
+			log.Printf("Reconcile %s: waiting (workloads=%d, nat=pending, eips=%d)",
+				az, len(workloads), len(eips))
+		} else {
+			log.Printf("Reconcile %s: converged (workloads=%d, nat=%s, eips=%d)",
+				az, len(workloads), natState(nat), len(eips))
+		}
+		return nil
+	}
+
+	// --- Scale-down (!needNAT) ---
+	// Terminate any outdated NATs (no value keeping an outdated stopped NAT)
+	// and stop any running/pending current NATs.
+	anyActive := false
+	for _, old := range outdatedNATs {
+		log.Printf("No workloads in %s, terminating outdated NAT %s", az, old.InstanceID)
+		h.terminateInstance(ctx, old.InstanceID)
+		anyActive = true
+	}
+	if len(currentNATs) > 1 {
+		currentNATs = h.terminateDuplicateNATs(ctx, az, currentNATs)
+	}
+	if len(currentNATs) > 0 {
+		nat := currentNATs[0]
+		if nat.StateName == "running" || nat.StateName == "pending" {
 			log.Printf("No workloads in %s, stopping NAT %s", az, nat.InstanceID)
 			h.stopInstance(ctx, nat.InstanceID)
-			return
+			return nil
 		}
-		if nat != nil && nat.StateName == "stopping" {
+		if nat.StateName == "stopping" {
 			log.Printf("Reconcile %s: waiting (workloads=0, nat=stopping, eips=%d)",
 				az, len(eips))
-			return
+			return nil
 		}
-		// nat is stopped/nil — good
+		if natSupportsEgress(nat.StateName) {
+			anyActive = true
+		}
+	}
+	if anyActive {
+		return nil
 	}
 
-	// --- EIP convergence ---
-	natRunning := nat != nil && nat.StateName == "running"
-	natActive := nat != nil && natSupportsEgress(nat.StateName)
-	if natRunning && len(eips) == 0 {
-		log.Printf("NAT %s running with no EIP, allocating", nat.InstanceID)
-		h.allocateAndAttachEIP(ctx, nat, az)
-		return
-	}
-	if !needNAT && !natActive && len(eips) > 0 {
+	if len(eips) > 0 {
 		log.Printf("No workloads and NAT inactive, releasing %d EIP(s) in %s", len(eips), az)
 		h.releaseEIPs(ctx, eips)
-		return
-	}
-	if len(eips) > 1 {
-		log.Printf("Multiple EIPs (%d) in %s, releasing extras", len(eips), az)
-		h.releaseEIPs(ctx, eips[1:])
-		return
+		return nil
 	}
 
-	if nat != nil && nat.StateName == "pending" {
-		log.Printf("Reconcile %s: waiting (workloads=%d, nat=pending, eips=%d)",
-			az, len(workloads), len(eips))
-	} else {
-		log.Printf("Reconcile %s: converged (workloads=%d, nat=%s, eips=%d)",
-			az, len(workloads), natState(nat), len(eips))
+	var nat *Instance
+	if len(currentNATs) > 0 {
+		nat = currentNATs[0]
 	}
+	log.Printf("Reconcile %s: converged (workloads=0, nat=%s, eips=0)", az, natState(nat))
+	return nil
+}
+
+// reconcileReplacement performs a make-before-break (blue/green) replacement
+// when an active outdated NAT exists and a second ENI slot + route table are
+// configured. New connections cut over with 0ms blackout; pre-existing
+// long-lived TCP connections must reconnect because the replacement uses a new
+// EIP and fresh conntrack table. Falls back to terminate-first when the
+// outdated NAT is idle or single-slot legacy mode is used.
+func (h *Handler) reconcileReplacement(
+	ctx context.Context,
+	az, vpc string,
+	workloads []*Instance,
+	currentNATs, outdatedNATs []*Instance,
+	eips []ec2types.Address,
+) error {
+	if len(outdatedNATs) > 1 {
+		outdatedNATs = h.terminateDuplicateNATs(ctx, az, outdatedNATs)
+	}
+	if len(currentNATs) > 1 {
+		currentNATs = h.terminateDuplicateNATs(ctx, az, currentNATs)
+	}
+
+	oldNAT := outdatedNATs[0]
+
+	// Replacement already launched — drive it to ready, cut over route, then retire oldNAT.
+	if len(currentNATs) > 0 {
+		newNAT := currentNATs[0]
+		switch newNAT.StateName {
+		case "pending", "stopping":
+			log.Printf("Blue/green replacement %s is %s in %s; keeping %s active",
+				newNAT.InstanceID, newNAT.StateName, az, oldNAT.InstanceID)
+			return nil
+		case "stopped":
+			log.Printf("Starting stopped replacement NAT %s in %s", newNAT.InstanceID, az)
+			h.startInstance(ctx, newNAT.InstanceID)
+			return nil
+		case "running":
+			if !natHasEIP(newNAT) {
+				log.Printf("Allocating EIP for replacement NAT %s in %s", newNAT.InstanceID, az)
+				if !h.allocateAndAttachEIP(ctx, newNAT, az) {
+					return fmt.Errorf("failed to attach EIP to replacement NAT %s in %s", newNAT.InstanceID, az)
+				}
+			}
+			// Wait for OS/SNAT boot while oldNAT continues serving live traffic.
+			if err := h.waitForNATWarmup(ctx, newNAT); err != nil {
+				log.Printf("Warmup deferred for %s (%v); keeping outdated NAT %s active",
+					newNAT.InstanceID, err, oldNAT.InstanceID)
+				return err
+			}
+			if !h.ensureRouteToNAT(ctx, az, newNAT) {
+				log.Printf("Route cutover to %s failed; keeping outdated NAT %s active",
+					newNAT.InstanceID, oldNAT.InstanceID)
+				return fmt.Errorf("failed to switch route in %s to replacement NAT %s", az, newNAT.InstanceID)
+			}
+			log.Printf("Blue/green cutover complete in %s: terminating outdated NAT %s (active=%s)",
+				az, oldNAT.InstanceID, newNAT.InstanceID)
+			h.terminateInstance(ctx, oldNAT.InstanceID)
+			h.releaseNATsEIP(ctx, eips, oldNAT)
+			return nil
+		}
+	}
+
+	// No replacement launched yet. Use blue/green if oldNAT is actively serving
+	// traffic and an alternate slot + route table are available.
+	if natSupportsEgress(oldNAT.StateName) && h.RouteTableByAZ[az] != "" {
+		altSlot := otherSlot(natSlot(oldNAT))
+		ltID, version, err := h.resolveLT(ctx, az, vpc, altSlot)
+		if err != nil {
+			log.Printf("Launch template lookup failed for slot %s in %s (%v); keeping active NAT %s running",
+				altSlot, az, err, oldNAT.InstanceID)
+			return fmt.Errorf("resolve launch template for slot %s in %s: %w", altSlot, az, err)
+		}
+		if ltID == "" {
+			log.Printf("No launch template found for slot %s in %s; keeping active NAT %s running",
+				altSlot, az, oldNAT.InstanceID)
+			return fmt.Errorf("no launch template found for slot %s in %s", altSlot, az)
+		}
+		log.Printf("NAT %s (slot %s) has outdated config in %s (workloads=%d); launching blue/green replacement in slot %s",
+			oldNAT.InstanceID, natSlot(oldNAT), az, len(workloads), altSlot)
+		if iid := h.runNATFromLT(ctx, az, altSlot, ltID, version); iid == "" {
+			log.Printf("Blue/green replacement launch failed in %s; keeping active NAT %s running", az, oldNAT.InstanceID)
+			return fmt.Errorf("failed to launch blue/green replacement in %s slot %s", az, altSlot)
+		}
+		return nil
+	}
+
+	// Fallback: oldNAT is idle (stopped/stopping) or single-slot legacy mode.
+	log.Printf("NAT %s has outdated config, terminating for replacement", oldNAT.InstanceID)
+	h.terminateInstance(ctx, oldNAT.InstanceID)
+	return nil
 }
 
 func natState(nat *Instance) string {

@@ -20,6 +20,7 @@ type Instance struct {
 	StateName         string
 	VpcID             string
 	AZ                string
+	LaunchTime        time.Time
 	Tags              []ec2types.Tag
 	NetworkInterfaces []ec2types.InstanceNetworkInterface
 }
@@ -38,9 +39,19 @@ func instanceFromAPI(i ec2types.Instance) *Instance {
 		StateName:         stateName,
 		VpcID:             aws.ToString(i.VpcId),
 		AZ:                az,
+		LaunchTime:        aws.ToTime(i.LaunchTime),
 		Tags:              i.Tags,
 		NetworkInterfaces: i.NetworkInterfaces,
 	}
+}
+
+func tagValue(tags []ec2types.Tag, key string) string {
+	for _, t := range tags {
+		if aws.ToString(t.Key) == key {
+			return aws.ToString(t.Value)
+		}
+	}
+	return ""
 }
 
 func hasTag(tags []ec2types.Tag, key, value string) bool {
@@ -50,6 +61,20 @@ func hasTag(tags []ec2types.Tag, key, value string) bool {
 		}
 	}
 	return false
+}
+
+func natSlot(inst *Instance) string {
+	if inst != nil && tagValue(inst.Tags, "NatSlot") == "b" {
+		return "b"
+	}
+	return "a"
+}
+
+func otherSlot(slot string) string {
+	if slot == "b" {
+		return "a"
+	}
+	return "b"
 }
 
 func (h *Handler) getInstance(ctx context.Context, instanceID string) *Instance {
@@ -137,7 +162,7 @@ func (h *Handler) findEIPs(ctx context.Context, az string) []ec2types.Address {
 	return resp.Addresses
 }
 
-// findConfiguredAZs returns the AZs that have a launch template configured.
+// findConfiguredAZs returns the deduplicated AZs that have a launch template configured.
 func (h *Handler) findConfiguredAZs(ctx context.Context) []string {
 	defer timed("find_configured_azs")()
 	resp, err := h.EC2.DescribeLaunchTemplates(ctx, &ec2.DescribeLaunchTemplatesInput{
@@ -149,12 +174,13 @@ func (h *Handler) findConfiguredAZs(ctx context.Context) []string {
 		return nil
 	}
 
+	seen := map[string]bool{}
 	var azs []string
 	for _, lt := range resp.LaunchTemplates {
-		for _, tag := range lt.Tags {
-			if aws.ToString(tag.Key) == "AvailabilityZone" {
-				azs = append(azs, aws.ToString(tag.Value))
-			}
+		az := tagValue(lt.Tags, "AvailabilityZone")
+		if az != "" && !seen[az] {
+			seen[az] = true
+			azs = append(azs, az)
 		}
 	}
 	return azs
@@ -162,21 +188,39 @@ func (h *Handler) findConfiguredAZs(ctx context.Context) []string {
 
 // --- Reconciliation actions ---
 
-// terminateDuplicateNATs keeps the best NAT (prefer running) and terminates the rest.
-// Returns the kept NAT as a single-element slice.
-func (h *Handler) terminateDuplicateNATs(ctx context.Context, nats []*Instance) []*Instance {
+// terminateDuplicateNATs keeps the best NAT (preferring an actively routed
+// running NAT when RouteTableByAZ is configured, then running/pending) and
+// terminates the rest. Returns the kept NAT as a single-element slice.
+func (h *Handler) terminateDuplicateNATs(ctx context.Context, az string, nats []*Instance) []*Instance {
 	log.Printf("%d NAT instances found, deduplicating", len(nats))
 
-	// Prefer running instances.
-	var running []*Instance
-	for _, n := range nats {
-		if n.StateName == "pending" || n.StateName == "running" {
-			running = append(running, n)
+	var keep *Instance
+	if rtbID := h.RouteTableByAZ[az]; rtbID != "" {
+		if routedENI, active := h.activeRouteENI(ctx, rtbID); active && routedENI != "" {
+			for _, n := range nats {
+				if n.StateName == "running" {
+					if priv := getPrivateENI(n); priv != nil &&
+						strings.EqualFold(aws.ToString(priv.NetworkInterfaceId), routedENI) {
+						keep = n
+						break
+					}
+				}
+			}
 		}
 	}
-	keep := nats[0]
-	if len(running) > 0 {
-		keep = running[0]
+
+	if keep == nil {
+		// Prefer running instances.
+		var running []*Instance
+		for _, n := range nats {
+			if n.StateName == "pending" || n.StateName == "running" {
+				running = append(running, n)
+			}
+		}
+		keep = nats[0]
+		if len(running) > 0 {
+			keep = running[0]
+		}
 	}
 
 	for _, n := range nats {
@@ -221,13 +265,14 @@ func (h *Handler) stopInstance(ctx context.Context, instanceID string) {
 }
 
 // allocateAndAttachEIP allocates an EIP and associates it to the NAT's public ENI.
-func (h *Handler) allocateAndAttachEIP(ctx context.Context, nat *Instance, az string) {
+// Returns true if the ENI has an EIP attached after this call.
+func (h *Handler) allocateAndAttachEIP(ctx context.Context, nat *Instance, az string) bool {
 	defer timed("allocate_and_attach_eip")()
 
 	eni := getPublicENI(nat)
 	if eni == nil {
 		log.Printf("No public ENI on %s", nat.InstanceID)
-		return
+		return false
 	}
 
 	eniID := aws.ToString(eni.NetworkInterfaceId)
@@ -235,7 +280,7 @@ func (h *Handler) allocateAndAttachEIP(ctx context.Context, nat *Instance, az st
 	// If ENI already has an EIP (e.g. EIP tag query lagged), skip.
 	if eni.Association != nil && aws.ToString(eni.Association.PublicIp) != "" {
 		log.Printf("ENI %s already has EIP %s", eniID, aws.ToString(eni.Association.PublicIp))
-		return
+		return true
 	}
 
 	alloc, err := h.EC2.AllocateAddress(ctx, &ec2.AllocateAddressInput{
@@ -251,7 +296,7 @@ func (h *Handler) allocateAndAttachEIP(ctx context.Context, nat *Instance, az st
 	})
 	if err != nil {
 		log.Printf("Failed to allocate EIP: %v", err)
-		return
+		return false
 	}
 	allocID := aws.ToString(alloc.AllocationId)
 
@@ -262,9 +307,13 @@ func (h *Handler) allocateAndAttachEIP(ctx context.Context, nat *Instance, az st
 	if err != nil {
 		log.Printf("Failed to associate EIP: %v", err)
 		h.EC2.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(allocID)})
-		return
+		return false
+	}
+	eni.Association = &ec2types.InstanceNetworkInterfaceAssociation{
+		PublicIp: alloc.PublicIp,
 	}
 	log.Printf("Attached EIP %s to %s", aws.ToString(alloc.PublicIp), eniID)
+	return true
 }
 
 // releaseEIPs disassociates and releases a list of EIPs.
@@ -290,18 +339,204 @@ func (h *Handler) releaseEIPs(ctx context.Context, eips []ec2types.Address) {
 	}
 }
 
-// --- ENI helper ---
+// releaseNATsEIP releases only the EIP(s) associated with targetNAT's public ENI
+// or public IP. Used during blue/green cutover so unrelated EIPs are never touched.
+func (h *Handler) releaseNATsEIP(ctx context.Context, eips []ec2types.Address, targetNAT *Instance) {
+	if len(eips) == 0 || targetNAT == nil {
+		return
+	}
+	var targetENIID, targetPublicIP string
+	if eni := getPublicENI(targetNAT); eni != nil {
+		targetENIID = aws.ToString(eni.NetworkInterfaceId)
+		if eni.Association != nil {
+			targetPublicIP = aws.ToString(eni.Association.PublicIp)
+		}
+	}
+	if targetENIID == "" && targetPublicIP == "" {
+		return
+	}
+	var matched []ec2types.Address
+	for _, addr := range eips {
+		addrENI := aws.ToString(addr.NetworkInterfaceId)
+		addrIP := aws.ToString(addr.PublicIp)
+		if (targetENIID != "" && addrENI == targetENIID) || (targetPublicIP != "" && addrIP == targetPublicIP) {
+			matched = append(matched, addr)
+		}
+	}
+	if len(matched) > 0 {
+		h.releaseEIPs(ctx, matched)
+	}
+}
+
+// releaseStaleEIPs releases EIPs that are not associated with keepNAT's public ENI.
+// It never releases the active NAT's EIP.
+func (h *Handler) releaseStaleEIPs(ctx context.Context, eips []ec2types.Address, keepNAT *Instance) {
+	if len(eips) == 0 {
+		return
+	}
+	if keepNAT == nil {
+		h.releaseEIPs(ctx, eips)
+		return
+	}
+
+	var keepENIID, keepPublicIP string
+	if eni := getPublicENI(keepNAT); eni != nil {
+		keepENIID = aws.ToString(eni.NetworkInterfaceId)
+		if eni.Association != nil {
+			keepPublicIP = aws.ToString(eni.Association.PublicIp)
+		}
+	}
+
+	var stale []ec2types.Address
+	matchedActive := false
+	hasAnyMetadata := false
+	for _, addr := range eips {
+		addrENI := aws.ToString(addr.NetworkInterfaceId)
+		addrIP := aws.ToString(addr.PublicIp)
+		if addrENI != "" || addrIP != "" {
+			hasAnyMetadata = true
+		}
+		if (keepENIID != "" && addrENI == keepENIID) || (keepPublicIP != "" && addrIP == keepPublicIP) {
+			matchedActive = true
+			continue
+		}
+		stale = append(stale, addr)
+	}
+
+	// If none of the addresses carry ENI/IP metadata (e.g. minimal mocks),
+	// preserve the first EIP and only release extras.
+	if !matchedActive && !hasAnyMetadata {
+		if len(eips) > 1 {
+			h.releaseEIPs(ctx, eips[1:])
+		}
+		return
+	}
+
+	if len(stale) > 0 {
+		h.releaseEIPs(ctx, stale)
+	}
+}
+
+// --- ENI helpers ---
 
 // getPublicENI returns the primary network interface (device index 0).
 // For NAT instances launched via our templates, this is the public-facing ENI
 // where the Elastic IP should be attached.
 func getPublicENI(inst *Instance) *ec2types.InstanceNetworkInterface {
 	for i := range inst.NetworkInterfaces {
-		if aws.ToInt32(inst.NetworkInterfaces[i].Attachment.DeviceIndex) == 0 {
+		if inst.NetworkInterfaces[i].Attachment != nil &&
+			aws.ToInt32(inst.NetworkInterfaces[i].Attachment.DeviceIndex) == 0 {
 			return &inst.NetworkInterfaces[i]
 		}
 	}
 	return nil
+}
+
+// getPrivateENI returns the secondary network interface (device index 1),
+// which serves as the 0.0.0.0/0 route target for the AZ's private route table.
+func getPrivateENI(inst *Instance) *ec2types.InstanceNetworkInterface {
+	for i := range inst.NetworkInterfaces {
+		if inst.NetworkInterfaces[i].Attachment != nil &&
+			aws.ToInt32(inst.NetworkInterfaces[i].Attachment.DeviceIndex) == 1 {
+			return &inst.NetworkInterfaces[i]
+		}
+	}
+	return nil
+}
+
+func natHasEIP(inst *Instance) bool {
+	eni := getPublicENI(inst)
+	return eni != nil && eni.Association != nil && aws.ToString(eni.Association.PublicIp) != ""
+}
+
+// --- Route table cutover helpers ---
+
+func (h *Handler) activeRouteENI(ctx context.Context, rtbID string) (string, bool) {
+	resp, err := h.EC2.DescribeRouteTables(ctx, &ec2.DescribeRouteTablesInput{
+		RouteTableIds: []string{rtbID},
+	})
+	if err != nil {
+		log.Printf("Failed to describe route table %s: %v", rtbID, err)
+		return "", false
+	}
+	for _, rt := range resp.RouteTables {
+		for _, r := range rt.Routes {
+			if aws.ToString(r.DestinationCidrBlock) == "0.0.0.0/0" {
+				return aws.ToString(r.NetworkInterfaceId), r.State == ec2types.RouteStateActive
+			}
+		}
+	}
+	return "", false
+}
+
+// ensureRouteToNAT points the AZ's private route table 0.0.0.0/0 route at
+// nat's private ENI via ec2:ReplaceRoute. Returns true if the route already
+// points to nat (or RouteTableByAZ is unset), or if ReplaceRoute succeeded.
+func (h *Handler) ensureRouteToNAT(ctx context.Context, az string, nat *Instance) bool {
+	rtbID := h.RouteTableByAZ[az]
+	if rtbID == "" {
+		return true
+	}
+	privENI := getPrivateENI(nat)
+	if privENI == nil {
+		log.Printf("No private ENI on NAT %s; cannot update route table %s", nat.InstanceID, rtbID)
+		return false
+	}
+	privENIID := aws.ToString(privENI.NetworkInterfaceId)
+
+	currentENI, active := h.activeRouteENI(ctx, rtbID)
+	if active && strings.EqualFold(currentENI, privENIID) {
+		return true
+	}
+
+	defer timed("replace_route")()
+	_, err := h.EC2.ReplaceRoute(ctx, &ec2.ReplaceRouteInput{
+		RouteTableId:         aws.String(rtbID),
+		DestinationCidrBlock: aws.String("0.0.0.0/0"),
+		NetworkInterfaceId:   aws.String(privENIID),
+	})
+	if err != nil {
+		log.Printf("Failed to switch route 0.0.0.0/0 in %s (%s) to %s: %v", az, rtbID, privENIID, err)
+		return false
+	}
+	log.Printf("Switched route 0.0.0.0/0 in %s (%s) to NAT %s private ENI %s", az, rtbID, nat.InstanceID, privENIID)
+	return true
+}
+
+// waitForNATWarmup waits until the replacement NAT has had enough boot time
+// for snat.service to finish configuring IP forwarding and iptables before
+// traffic is cut over. Returns an error instead of bypassing warmup if the
+// Lambda deadline is too close to finish safely.
+func (h *Handler) waitForNATWarmup(ctx context.Context, nat *Instance) error {
+	if h.CutoverWarmup <= 0 {
+		return nil
+	}
+	remaining := h.CutoverWarmup
+	if !nat.LaunchTime.IsZero() {
+		elapsed := time.Since(nat.LaunchTime)
+		remaining = h.CutoverWarmup - elapsed
+	}
+	if remaining <= 0 {
+		return nil
+	}
+	const deadlineBuffer = 15 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		maxWait := time.Until(deadline) - deadlineBuffer
+		if maxWait < remaining {
+			return fmt.Errorf("insufficient Lambda time remaining (%s) to finish %s warmup for %s",
+				maxWait.Round(time.Millisecond), remaining.Round(time.Millisecond), nat.InstanceID)
+		}
+	}
+	log.Printf("Waiting %s for replacement NAT %s to finish boot/SNAT warmup before route cutover",
+		remaining.Round(time.Millisecond), nat.InstanceID)
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("context cancelled during warmup for %s: %w", nat.InstanceID, ctx.Err())
+	}
 }
 
 // --- Config version ---
@@ -320,7 +555,7 @@ func (h *Handler) isCurrentConfig(inst *Instance) bool {
 
 // --- NAT lifecycle helpers ---
 
-func (h *Handler) resolveLT(ctx context.Context, az, vpc string) (string, int64) {
+func (h *Handler) resolveLT(ctx context.Context, az, vpc, slot string) (string, int64, error) {
 	defer timed("resolve_lt")()
 	resp, err := h.EC2.DescribeLaunchTemplates(ctx, &ec2.DescribeLaunchTemplatesInput{
 		Filters: []ec2types.Filter{
@@ -328,26 +563,65 @@ func (h *Handler) resolveLT(ctx context.Context, az, vpc string) (string, int64)
 			{Name: aws.String("tag:VpcId"), Values: []string{vpc}},
 		},
 	})
-	if err != nil || len(resp.LaunchTemplates) == 0 {
-		return "", 0
+	if err != nil {
+		return "", 0, err
+	}
+	if len(resp.LaunchTemplates) == 0 {
+		return "", 0, nil
 	}
 
-	ltID := aws.ToString(resp.LaunchTemplates[0].LaunchTemplateId)
-	version := aws.ToInt64(resp.LaunchTemplates[0].LatestVersionNumber)
-	if version == 0 {
-		version = aws.ToInt64(resp.LaunchTemplates[0].DefaultVersionNumber)
+	var chosen *ec2types.LaunchTemplate
+	if slot != "" {
+		for i := range resp.LaunchTemplates {
+			if tagValue(resp.LaunchTemplates[i].Tags, "NatSlot") == slot {
+				chosen = &resp.LaunchTemplates[i]
+				break
+			}
+		}
+		if chosen == nil {
+			return "", 0, nil
+		}
+	} else {
+		// Default slot selection: prefer slot "a", falling back to first template
+		// for backward compatibility with single-template deployments/tests.
+		for i := range resp.LaunchTemplates {
+			if tagValue(resp.LaunchTemplates[i].Tags, "NatSlot") == "a" {
+				chosen = &resp.LaunchTemplates[i]
+				break
+			}
+		}
+		if chosen == nil {
+			chosen = &resp.LaunchTemplates[0]
+		}
 	}
-	return ltID, version
+
+	ltID := aws.ToString(chosen.LaunchTemplateId)
+	version := aws.ToInt64(chosen.LatestVersionNumber)
+	if version == 0 {
+		version = aws.ToInt64(chosen.DefaultVersionNumber)
+	}
+	return ltID, version, nil
 }
 
 func (h *Handler) createNAT(ctx context.Context, az, vpc string) string {
-	defer timed("create_nat")()
+	return h.createNATInSlot(ctx, az, vpc, "")
+}
 
-	ltID, version := h.resolveLT(ctx, az, vpc)
-	if ltID == "" {
-		log.Printf("No launch template for AZ=%s VPC=%s", az, vpc)
+func (h *Handler) createNATInSlot(ctx context.Context, az, vpc, slot string) string {
+	ltID, version, err := h.resolveLT(ctx, az, vpc, slot)
+	if err != nil {
+		log.Printf("Error resolving launch template for AZ=%s VPC=%s slot=%q: %v", az, vpc, slot, err)
 		return ""
 	}
+	if ltID == "" {
+		log.Printf("No launch template for AZ=%s VPC=%s slot=%q", az, vpc, slot)
+		return ""
+	}
+	return h.runNATFromLT(ctx, az, slot, ltID, version)
+}
+
+func (h *Handler) runNATFromLT(ctx context.Context, az, slot, ltID string, version int64) string {
+	defer timed("create_nat")()
 
 	input := &ec2.RunInstancesInput{
 		LaunchTemplate: &ec2types.LaunchTemplateSpecification{
@@ -362,12 +636,23 @@ func (h *Handler) createNAT(ctx context.Context, az, vpc string) string {
 		log.Printf("Launch template %s has no version metadata, using EC2 default version", ltID)
 	}
 
+	var extraTags []ec2types.Tag
 	if h.ConfigVersion != "" {
+		extraTags = append(extraTags, ec2types.Tag{
+			Key:   aws.String("ConfigVersion"),
+			Value: aws.String(h.ConfigVersion),
+		})
+	}
+	if slot != "" {
+		extraTags = append(extraTags, ec2types.Tag{
+			Key:   aws.String("NatSlot"),
+			Value: aws.String(slot),
+		})
+	}
+	if len(extraTags) > 0 {
 		input.TagSpecifications = []ec2types.TagSpecification{{
 			ResourceType: ec2types.ResourceTypeInstance,
-			Tags: []ec2types.Tag{
-				{Key: aws.String("ConfigVersion"), Value: aws.String(h.ConfigVersion)},
-			},
+			Tags:         extraTags,
 		}}
 	}
 
@@ -377,7 +662,7 @@ func (h *Handler) createNAT(ctx context.Context, az, vpc string) string {
 		return ""
 	}
 	iid := aws.ToString(resp.Instances[0].InstanceId)
-	log.Printf("Created NAT instance %s in %s", iid, az)
+	log.Printf("Created NAT instance %s in %s (slot=%q)", iid, az, slot)
 	return iid
 }
 
