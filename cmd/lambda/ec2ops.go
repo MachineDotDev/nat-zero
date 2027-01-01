@@ -221,7 +221,7 @@ func (h *Handler) startInstance(ctx context.Context, instanceID string) error {
 // ModifyInstanceAttribute and retries in preference order.
 func (h *Handler) startNAT(ctx context.Context, az string, nat *Instance) {
 	err := h.startInstance(ctx, nat.InstanceID)
-	if err == nil || isNonFallbackError(ctx, err) {
+	if err == nil || !isInstanceTypeFallbackError(ctx, err) {
 		return
 	}
 
@@ -245,7 +245,7 @@ func (h *Handler) startNAT(ctx context.Context, az string, nat *Instance) {
 		})
 		if modErr != nil {
 			log.Printf("Failed to modify NAT %s instance type to %s: %v", nat.InstanceID, instanceType, modErr)
-			if isNonFallbackError(ctx, modErr) {
+			if !isInstanceTypeFallbackError(ctx, modErr) {
 				return
 			}
 			continue
@@ -253,7 +253,7 @@ func (h *Handler) startNAT(ctx context.Context, az string, nat *Instance) {
 		if startErr := h.startInstance(ctx, nat.InstanceID); startErr == nil {
 			log.Printf("Started NAT %s in %s with fallback instance type %s", nat.InstanceID, az, instanceType)
 			return
-		} else if isNonFallbackError(ctx, startErr) {
+		} else if !isInstanceTypeFallbackError(ctx, startErr) {
 			return
 		}
 	}
@@ -457,7 +457,7 @@ func (h *Handler) runNATFromLT(ctx context.Context, az, ltID string, version int
 			log.Printf("Failed to create NAT instance: %v", err)
 		}
 
-		if isNonFallbackError(ctx, err) || i == len(candidates)-1 {
+		if !isInstanceTypeFallbackError(ctx, err) || i == len(candidates)-1 {
 			return ""
 		}
 	}
@@ -582,36 +582,59 @@ func isErrCode(err error, code string) bool {
 	return strings.Contains(err.Error(), code)
 }
 
-// isNonFallbackError returns true for errors that are unrelated to the chosen
-// instance type (e.g. auth, throttling, ENI in use, invalid instance state,
-// context cancellation), where trying another instance type cannot help.
-func isNonFallbackError(ctx context.Context, err error) bool {
-	if ctx.Err() != nil {
-		return true
+// isInstanceTypeFallbackError returns true only for recognized EC2 capacity,
+// availability, quota, or instance-type compatibility errors where trying
+// another instance type can succeed. Unrecognized or transient errors (such as
+// InternalError or ServiceUnavailable) return false to avoid unnecessary
+// retries or resizing.
+func isInstanceTypeFallbackError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
 	}
-	nonFallbackCodes := []string{
-		"UnauthorizedOperation",
-		"AuthFailure",
-		"AccessDenied",
-		"AccessDeniedException",
-		"RequestLimitExceeded",
-		"Throttling",
-		"ThrottlingException",
-		"InvalidNetworkInterfaceID.InUse",
-		"InvalidNetworkInterfaceID.NotFound",
-		"InvalidLaunchTemplateId.NotFound",
-		"InvalidLaunchTemplateName.NotFoundException",
-		"InvalidAMIID.NotFound",
-		"InvalidAMIID.Malformed",
-		"InvalidSubnetID.NotFound",
-		"InvalidGroup.NotFound",
-		"InvalidInstanceID.NotFound",
-		"IncorrectInstanceState",
+
+	fallbackCodes := []string{
+		"InsufficientInstanceCapacity",
+		"InsufficientCapacity",
+		"InsufficientHostCapacity",
+		"UnfulfillableCapacity",
+		"Unsupported",
+		"UnsupportedOperation",
+		"InvalidInstanceType",
+		"InvalidInstanceAttributeValue",
+		"InstanceLimitExceeded",
+		"VcpuLimitExceeded",
+		"MaxSpotInstanceCountExceeded",
+		"SpotMaxPriceTooLow",
+		"OptInRequired",
 	}
-	for _, code := range nonFallbackCodes {
+	for _, code := range fallbackCodes {
 		if isErrCode(err, code) {
 			return true
 		}
 	}
+
+	// Parameter errors can indicate either an incompatible instance type or an
+	// unrelated request error; only fall back when the message explicitly
+	// points to an instance-type compatibility constraint.
+	if isErrCode(err, "InvalidParameterValue") || isErrCode(err, "InvalidParameterCombination") {
+		msg := strings.ToLower(err.Error())
+		for _, hint := range []string{
+			"instance type",
+			"instancetype",
+			"architecture",
+			"virtualization",
+			"network interface",
+			"ebs-optimized",
+			"ebs optimized",
+			"ena support",
+			"enhanced networking",
+			"nvme",
+		} {
+			if strings.Contains(msg, hint) {
+				return true
+			}
+		}
+	}
+
 	return false
 }

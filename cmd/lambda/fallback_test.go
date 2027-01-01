@@ -143,6 +143,9 @@ func TestCreateNATFallback(t *testing.T) {
 		"UnauthorizedOperation",
 		"InvalidNetworkInterfaceID.InUse",
 		"RequestLimitExceeded",
+		"InternalError",
+		"ServiceUnavailable",
+		"SomeUnknownError",
 	} {
 		t.Run("stops immediately on non-fallback error "+code, func(t *testing.T) {
 			mock := &mockEC2{}
@@ -164,6 +167,48 @@ func TestCreateNATFallback(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("falls back on instance-type parameter error but stops on unrelated parameter error", func(t *testing.T) {
+		t.Run("instance-type parameter error falls back", func(t *testing.T) {
+			mock := &mockEC2{}
+			setupLT(mock)
+			var tried []string
+			mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+				it := string(params.InstanceType)
+				tried = append(tried, it)
+				if it == "c8gn.medium" {
+					return nil, &apiError{code: "InvalidParameterCombination", message: "Instance type c8gn.medium does not support requested network interface count"}
+				}
+				return &ec2.RunInstancesOutput{
+					Instances: []ec2types.Instance{{InstanceId: aws.String("i-ok")}},
+				}, nil
+			}
+			h := newTestHandler(mock)
+			h.InstanceTypesByAZ = map[string][]string{testAZ: {"c8gn.medium", "c7g.medium"}}
+			if got := h.createNAT(context.Background(), testAZ, testVPC); got != "i-ok" {
+				t.Fatalf("expected i-ok, got %q", got)
+			}
+			if !reflect.DeepEqual(tried, []string{"c8gn.medium", "c7g.medium"}) {
+				t.Fatalf("expected fallback attempts, got %v", tried)
+			}
+		})
+
+		t.Run("unrelated parameter error stops immediately", func(t *testing.T) {
+			mock := &mockEC2{}
+			setupLT(mock)
+			mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+				return nil, &apiError{code: "InvalidParameterValue", message: "Value (bad-tag) for parameter TagSpecifications is invalid"}
+			}
+			h := newTestHandler(mock)
+			h.InstanceTypesByAZ = map[string][]string{testAZ: {"c8gn.medium", "c7g.medium"}}
+			if got := h.createNAT(context.Background(), testAZ, testVPC); got != "" {
+				t.Fatalf("expected empty result, got %q", got)
+			}
+			if mock.callCount("RunInstances") != 1 {
+				t.Fatalf("expected 1 RunInstances call on unrelated InvalidParameterValue, got %d", mock.callCount("RunInstances"))
+			}
+		})
+	})
 
 	t.Run("stops immediately when context is canceled", func(t *testing.T) {
 		mock := &mockEC2{}
@@ -252,7 +297,7 @@ func TestStartNATFallback(t *testing.T) {
 			next := aws.ToString(params.InstanceType.Value)
 			modifiedTo = append(modifiedTo, next)
 			if next == "c7g.medium" {
-				return nil, &apiError{code: "InvalidParameterCombination", message: "cannot resize"}
+				return nil, &apiError{code: "InvalidParameterCombination", message: "Instance type c7g.medium is not supported for this architecture"}
 			}
 			currentType = next
 			return &ec2.ModifyInstanceAttributeOutput{}, nil
@@ -317,6 +362,9 @@ func TestStartNATFallback(t *testing.T) {
 		"UnauthorizedOperation",
 		"InvalidInstanceID.NotFound",
 		"RequestLimitExceeded",
+		"InternalError",
+		"ServiceUnavailable",
+		"SomeUnknownError",
 	} {
 		t.Run("does not modify instance on non-fallback start error "+code, func(t *testing.T) {
 			mock := &mockEC2{}
@@ -338,13 +386,46 @@ func TestStartNATFallback(t *testing.T) {
 		})
 	}
 
-	t.Run("stops immediately if ModifyInstanceAttribute returns UnauthorizedOperation", func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "UnauthorizedOperation", err: &apiError{code: "UnauthorizedOperation", message: "denied"}},
+		{name: "InternalError", err: &apiError{code: "InternalError", message: "transient AWS error"}},
+		{name: "unrelated InvalidParameterValue", err: &apiError{code: "InvalidParameterValue", message: "Tagging is not enabled for this request"}},
+	} {
+		t.Run("stops immediately if ModifyInstanceAttribute returns "+tc.name, func(t *testing.T) {
+			mock := &mockEC2{}
+			mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+			}
+			mock.ModifyInstanceAttributeFn = func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
+				return nil, tc.err
+			}
+
+			h := newTestHandler(mock)
+			h.InstanceTypesByAZ = map[string][]string{
+				testAZ: {"c8gn.medium", "c7g.medium", "t4g.small"},
+			}
+			nat := &Instance{InstanceID: "i-nat1", InstanceType: "c8gn.medium", StateName: "stopped"}
+
+			h.startNAT(context.Background(), testAZ, nat)
+
+			if mock.callCount("ModifyInstanceAttribute") != 1 {
+				t.Fatalf("expected 1 ModifyInstanceAttribute call before stopping on %s, got %d", tc.name, mock.callCount("ModifyInstanceAttribute"))
+			}
+		})
+	}
+
+	t.Run("stops fallback loop if retry StartInstances returns InternalError", func(t *testing.T) {
 		mock := &mockEC2{}
+		attempts := 0
 		mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
-			return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
-		}
-		mock.ModifyInstanceAttributeFn = func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
-			return nil, &apiError{code: "UnauthorizedOperation", message: "denied"}
+			attempts++
+			if attempts == 1 {
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+			}
+			return nil, &apiError{code: "InternalError", message: "transient backend error"}
 		}
 
 		h := newTestHandler(mock)
@@ -356,7 +437,10 @@ func TestStartNATFallback(t *testing.T) {
 		h.startNAT(context.Background(), testAZ, nat)
 
 		if mock.callCount("ModifyInstanceAttribute") != 1 {
-			t.Fatalf("expected 1 ModifyInstanceAttribute call before stopping, got %d", mock.callCount("ModifyInstanceAttribute"))
+			t.Fatalf("expected 1 ModifyInstanceAttribute call before stopping on retry InternalError, got %d", mock.callCount("ModifyInstanceAttribute"))
+		}
+		if mock.callCount("StartInstances") != 2 {
+			t.Fatalf("expected 2 StartInstances calls, got %d", mock.callCount("StartInstances"))
 		}
 	})
 
