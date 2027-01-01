@@ -83,7 +83,7 @@ run "empty_instance_types_preserves_legacy_behavior" {
   }
 }
 
-run "ordered_instance_types_supersedes_instance_type_and_updates_hash" {
+run "adding_fallbacks_preserves_config_version_for_same_preferred_type" {
   command = plan
 
   variables {
@@ -113,9 +113,30 @@ run "ordered_instance_types_supersedes_instance_type_and_updates_hash" {
   assert {
     condition = (
       aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"] ==
-      sha256("ami-0123456789abcdef0,c8gn.medium,on-demand,10,3000,125,true,[\"c8gn.medium\",\"c7g.medium\",\"t4g.small\"]")
+      sha256("ami-0123456789abcdef0,c8gn.medium,on-demand,10,3000,125,true")
     )
-    error_message = "CONFIG_VERSION should include jsonencode(instance_types)"
+    error_message = "Adding fallback types without changing the preferred type must not change CONFIG_VERSION"
+  }
+}
+
+run "changing_preferred_type_in_instance_types_updates_config_version" {
+  command = plan
+
+  variables {
+    instance_types = ["c7g.medium", "c8gn.medium", "t4g.small"]
+  }
+
+  assert {
+    condition     = aws_launch_template.nat_launch_template[0].instance_type == "c7g.medium"
+    error_message = "Launch template should use updated preferred type from instance_types"
+  }
+
+  assert {
+    condition = (
+      aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"] ==
+      sha256("ami-0123456789abcdef0,c7g.medium,on-demand,10,3000,125,true")
+    )
+    error_message = "Changing the preferred type in instance_types must update CONFIG_VERSION"
   }
 }
 
@@ -140,9 +161,9 @@ run "deduplicates_and_trims_instance_types" {
   assert {
     condition = (
       aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"] ==
-      sha256("ami-0123456789abcdef0,c8gn.medium,on-demand,10,3000,125,true,[\"c8gn.medium\",\"c7g.medium\"]")
+      sha256("ami-0123456789abcdef0,c8gn.medium,on-demand,10,3000,125,true")
     )
-    error_message = "CONFIG_VERSION must hash normalized instance_types and ignore superseded instance_type"
+    error_message = "CONFIG_VERSION must hash normalized preferred type and ignore superseded instance_type and fallback policy"
   }
 }
 

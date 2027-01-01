@@ -63,6 +63,72 @@ func TestParseInstanceTypesAndOverrides(t *testing.T) {
 	})
 }
 
+func TestIsCurrentConfigWithFallbackPolicy(t *testing.T) {
+	cfgTags := []ec2types.Tag{{Key: aws.String("ConfigVersion"), Value: aws.String("v1")}}
+
+	t.Run("keeps NAT running on preferred or allowed fallback type", func(t *testing.T) {
+		h := newTestHandler(nil)
+		h.ConfigVersion = "v1"
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
+
+		for _, it := range []string{"c8gn.medium", "c7g.medium"} {
+			inst := &Instance{AZ: testAZ, InstanceType: it, Tags: cfgTags}
+			if !h.isCurrentConfig(inst) {
+				t.Fatalf("expected instance type %s to satisfy policy", it)
+			}
+		}
+	})
+
+	t.Run("marks NAT outdated when its current fallback type is removed from policy", func(t *testing.T) {
+		h := newTestHandler(nil)
+		h.ConfigVersion = "v1"
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
+
+		inst := &Instance{AZ: testAZ, InstanceType: "t4g.small", Tags: cfgTags}
+		if h.isCurrentConfig(inst) {
+			t.Fatal("expected NAT running removed fallback type t4g.small to be treated as outdated")
+		}
+	})
+
+	t.Run("reconcile terminates NAT whose fallback type was removed from instance_types", func(t *testing.T) {
+		mock := &mockEC2{}
+		workTags := []ec2types.Tag{{Key: aws.String("App"), Value: aws.String("web")}}
+		natTags := []ec2types.Tag{
+			{Key: aws.String("nat-zero:managed"), Value: aws.String("true")},
+			{Key: aws.String("ConfigVersion"), Value: aws.String("v1")},
+		}
+		workInst := makeTestInstance("i-work1", "running", testVPC, testAZ, workTags, nil)
+		natInst := makeTestInstance("i-nat1", "running", testVPC, testAZ, natTags, nil)
+		natInst.InstanceType = ec2types.InstanceType("t4g.small")
+
+		mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+			if len(params.InstanceIds) > 0 {
+				return describeResponse(workInst), nil
+			}
+			for _, f := range params.Filters {
+				if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+					return describeResponse(natInst), nil
+				}
+			}
+			return describeResponse(workInst), nil
+		}
+		mock.DescribeAddressesFn = func(ctx context.Context, params *ec2.DescribeAddressesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
+			return &ec2.DescribeAddressesOutput{}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.ConfigVersion = "v1"
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
+
+		if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "running"}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if mock.callCount("TerminateInstances") != 1 {
+			t.Fatalf("expected TerminateInstances=1 for NAT on removed fallback type, got %d", mock.callCount("TerminateInstances"))
+		}
+	})
+}
+
 func TestCreateNATFallback(t *testing.T) {
 	setupLT := func(mock *mockEC2) {
 		mock.DescribeLaunchTemplatesFn = func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {

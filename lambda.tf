@@ -112,7 +112,6 @@ resource "aws_lambda_function" "nat_zero" {
         tostring(var.block_device_throughput),
         tostring(var.encrypt_root_volume),
         length(var.instance_type_by_az) > 0 ? jsonencode(var.instance_type_by_az) : null,
-        length(local.trimmed_instance_types) > 0 ? jsonencode(local.trimmed_instance_types) : null,
       ])))
     }
   }

@@ -373,15 +373,28 @@ func getPublicENI(inst *Instance) *ec2types.InstanceNetworkInterface {
 // --- Config version ---
 
 func (h *Handler) isCurrentConfig(inst *Instance) bool {
-	if h.ConfigVersion == "" {
-		return true
-	}
-	for _, t := range inst.Tags {
-		if aws.ToString(t.Key) == "ConfigVersion" {
-			return aws.ToString(t.Value) == h.ConfigVersion
+	if h.ConfigVersion != "" {
+		for _, t := range inst.Tags {
+			if aws.ToString(t.Key) == "ConfigVersion" {
+				if aws.ToString(t.Value) != h.ConfigVersion {
+					return false
+				}
+				break
+			}
 		}
 	}
-	return true // no tag to compare — assume current
+
+	candidates := h.instanceTypesForAZ(inst.AZ)
+	if len(candidates) > 0 && inst.InstanceType != "" {
+		for _, c := range candidates {
+			if c == inst.InstanceType {
+				return true
+			}
+		}
+		return false
+	}
+
+	return true
 }
 
 // --- NAT lifecycle helpers ---
