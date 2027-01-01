@@ -18,7 +18,7 @@ on:
         default: true
         type: boolean
       nat_instance_type:
-        description: Optional NAT instance type override for the integration gate (defaults to t4g.nano)
+        description: Optional NAT instance type override for the integration gate (defaults to c8gn.medium)
         required: false
         type: string
   workflow_call:

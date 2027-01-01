@@ -324,7 +324,7 @@ Full end-to-end test: deploys real AWS infrastructure via Terratest, exercises t
 - **Optional inputs**:
   - `nat_ami_id` — force the integration fixture onto a specific NAT AMI. If omitted, the fixture uses the module's promoted default AMI from `variables.tf`.
   - `updated_nat_ami_id` — exercise the AMI replacement path after a second `terraform apply`.
-  - `nat_instance_type` — override the integration fixture NAT instance type (defaults to `t4g.nano`).
+  - `nat_instance_type` — override the integration fixture NAT instance type (defaults to `c8gn.medium`).
 
 These inputs are test-only fixture controls. Normal module consumers should omit them and use the published nat-zero AMI defaults.
 

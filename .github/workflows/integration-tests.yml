@@ -12,7 +12,7 @@ on:
         required: false
         type: string
       nat_instance_type:
-        description: Optional NAT instance type override for the integration fixture (defaults to t4g.nano)
+        description: Optional NAT instance type override for the integration fixture (defaults to c8gn.medium)
         required: false
         type: string
   workflow_call:
