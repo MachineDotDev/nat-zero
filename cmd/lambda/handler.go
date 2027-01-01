@@ -13,6 +13,7 @@ import (
 // Event is the Lambda input payload.
 type Event struct {
 	Action     string `json:"action,omitempty"`
+	Async      bool   `json:"async,omitempty"`
 	InstanceID string `json:"instance_id,omitempty"`
 	State      string `json:"state,omitempty"`
 }
@@ -20,6 +21,8 @@ type Event struct {
 // Handler holds the EC2 client and configuration for the Lambda.
 type Handler struct {
 	EC2            EC2API
+	Lambda         LambdaInvoker
+	FunctionName   string
 	NATTagKey      string
 	NATTagValue    string
 	IgnoreTagKey   string
@@ -33,6 +36,15 @@ type Handler struct {
 	// CutoverWarmup waits for a replacement NAT to finish OS/SNAT boot before
 	// switching the route table away from the running outdated NAT.
 	CutoverWarmup time.Duration
+	// DefaultInstanceType is the primary instance type for AZs without an
+	// override when InstanceTypes is empty.
+	DefaultInstanceType string
+	// InstanceTypes is the ordered preference list of NAT instance types for
+	// launch and start fallback.
+	InstanceTypes []string
+	// InstanceTypeByAZ maps an AZ to its preferred primary instance type override,
+	// tried ahead of InstanceTypes.
+	InstanceTypeByAZ map[string]string
 }
 
 // HandleRequest is the Lambda entry point.
@@ -48,8 +60,13 @@ func (h *Handler) handle(ctx context.Context, event Event) error {
 		return nil
 	}
 	if event.Action == "sweep" {
-		// Sent by Terraform when always_on_azs changes: no EC2 event would
-		// otherwise start an always-on NAT in an AZ with no workloads.
+		if event.Async {
+			// Sent by Terraform on apply: enqueue asynchronously so Lambda's
+			// durable retry config handles transient EC2 failures instead of
+			// failing terraform apply synchronously.
+			log.Println("Queueing asynchronous sweep of all AZs")
+			return h.queueSweep(ctx)
+		}
 		log.Println("Running sweep of all AZs")
 		return h.sweepAllAZs(ctx)
 	}
@@ -90,7 +107,10 @@ func (h *Handler) resolveAZ(ctx context.Context, instanceID string) (*Instance, 
 // sweepAllAZs reconciles every AZ that has a launch template configured.
 func (h *Handler) sweepAllAZs(ctx context.Context) error {
 	defer timed("sweep_all_azs")()
-	azs := h.findConfiguredAZs(ctx)
+	azs, err := h.findConfiguredAZs(ctx)
+	if err != nil {
+		return err
+	}
 	var errs []error
 	for _, az := range azs {
 		if err := h.reconcile(ctx, az, h.TargetVPC, Event{}, nil); err != nil {
@@ -168,13 +188,12 @@ func (h *Handler) reconcile(ctx context.Context, az, vpc string, event Event, tr
 
 		if nat == nil || nat.StateName == "shutting-down" || nat.StateName == "terminated" {
 			log.Printf("Creating NAT in %s (workloads=%d)", az, len(workloads))
-			h.createNAT(ctx, az, vpc)
-			return nil
+			_, err := h.createNATWithErr(ctx, az, vpc)
+			return err
 		}
 		if nat.StateName == "stopped" {
 			log.Printf("Starting NAT %s", nat.InstanceID)
-			h.startInstance(ctx, nat.InstanceID)
-			return nil
+			return h.startNAT(ctx, az, nat)
 		}
 		if nat.StateName == "stopping" {
 			log.Printf("NAT %s is stopping, waiting for next event", nat.InstanceID)
@@ -289,8 +308,7 @@ func (h *Handler) reconcileReplacement(
 			return nil
 		case "stopped":
 			log.Printf("Starting stopped replacement NAT %s in %s", newNAT.InstanceID, az)
-			h.startInstance(ctx, newNAT.InstanceID)
-			return nil
+			return h.startNAT(ctx, az, newNAT)
 		case "running":
 			if !natHasEIP(newNAT) {
 				log.Printf("Allocating EIP for replacement NAT %s in %s", newNAT.InstanceID, az)
@@ -334,9 +352,9 @@ func (h *Handler) reconcileReplacement(
 		}
 		log.Printf("NAT %s (slot %s) has outdated config in %s (workloads=%d); launching blue/green replacement in slot %s",
 			oldNAT.InstanceID, natSlot(oldNAT), az, len(workloads), altSlot)
-		if iid := h.runNATFromLT(ctx, az, altSlot, ltID, version); iid == "" {
+		if _, err := h.runNATFromLT(ctx, az, altSlot, ltID, version); err != nil {
 			log.Printf("Blue/green replacement launch failed in %s; keeping active NAT %s running", az, oldNAT.InstanceID)
-			return fmt.Errorf("failed to launch blue/green replacement in %s slot %s", az, altSlot)
+			return fmt.Errorf("failed to launch blue/green replacement in %s slot %s: %w", az, altSlot, err)
 		}
 		return nil
 	}

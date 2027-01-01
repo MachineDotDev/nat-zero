@@ -90,6 +90,23 @@ module "nat_zero" {
 }
 ```
 
+## Fallback Instance Types
+
+To guard against `InsufficientInstanceCapacity` or AZ-level instance type availability errors, pass an ordered preference list with `instance_types`. The Lambda tries each type in order when launching a NAT (`RunInstances`) and resizes a stopped NAT in place (`ModifyInstanceAttribute`) if restarting it (`StartInstances`) fails:
+
+```hcl
+module "nat_zero" {
+  source = "github.com/MachineDotDev/nat-zero"
+
+  # ... required variables ...
+
+  # Tried in order: c8gn.medium -> c7g.medium -> t4g.small
+  instance_types = ["c8gn.medium", "c7g.medium", "t4g.small"]
+}
+```
+
+When non-empty, `instance_types` supersedes `instance_type`. You can still combine it with `instance_type_by_az` to put a different primary type first in a specific AZ while keeping the rest of `instance_types` as fallbacks.
+
 ## Per-AZ Instance Types
 
 When a preferred instance family isn't offered in every availability zone, or when AZs carry different traffic levels, override `instance_type` for specific AZs with `instance_type_by_az`. Any AZ not listed uses `instance_type`:

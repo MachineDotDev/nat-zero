@@ -11,12 +11,15 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
+	awslambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/smithy-go"
 )
 
 // Instance is a simplified EC2 instance representation.
 type Instance struct {
 	InstanceID        string
+	InstanceType      string
 	StateName         string
 	VpcID             string
 	AZ                string
@@ -36,6 +39,7 @@ func instanceFromAPI(i ec2types.Instance) *Instance {
 	}
 	return &Instance{
 		InstanceID:        aws.ToString(i.InstanceId),
+		InstanceType:      string(i.InstanceType),
 		StateName:         stateName,
 		VpcID:             aws.ToString(i.VpcId),
 		AZ:                az,
@@ -163,15 +167,19 @@ func (h *Handler) findEIPs(ctx context.Context, az string) []ec2types.Address {
 }
 
 // findConfiguredAZs returns the deduplicated AZs that have a launch template configured.
-func (h *Handler) findConfiguredAZs(ctx context.Context) []string {
+func (h *Handler) findConfiguredAZs(ctx context.Context) ([]string, error) {
 	defer timed("find_configured_azs")()
 	resp, err := h.EC2.DescribeLaunchTemplates(ctx, &ec2.DescribeLaunchTemplatesInput{
 		Filters: []ec2types.Filter{
 			{Name: aws.String("tag:VpcId"), Values: []string{h.TargetVPC}},
 		},
 	})
-	if err != nil || len(resp.LaunchTemplates) == 0 {
-		return nil
+	if err != nil {
+		log.Printf("Error finding configured AZs: %v", err)
+		return nil, err
+	}
+	if len(resp.LaunchTemplates) == 0 {
+		return nil, nil
 	}
 
 	seen := map[string]bool{}
@@ -183,7 +191,26 @@ func (h *Handler) findConfiguredAZs(ctx context.Context) []string {
 			azs = append(azs, az)
 		}
 	}
-	return azs
+	return azs, nil
+}
+
+// queueSweep enqueues an asynchronous self-invocation to run a full sweep with
+// Lambda's durable asynchronous retry queue.
+func (h *Handler) queueSweep(ctx context.Context) error {
+	if h.Lambda == nil || h.FunctionName == "" {
+		return fmt.Errorf("async sweep requires Lambda client and FunctionName")
+	}
+	_, err := h.Lambda.Invoke(ctx, &awslambda.InvokeInput{
+		FunctionName:   aws.String(h.FunctionName),
+		InvocationType: awslambdatypes.InvocationTypeEvent,
+		Payload:        []byte(`{"action":"sweep"}`),
+	})
+	if err != nil {
+		log.Printf("Failed to queue async sweep on %s: %v", h.FunctionName, err)
+		return err
+	}
+	log.Printf("Queued async sweep on %s", h.FunctionName)
+	return nil
 }
 
 // --- Reconciliation actions ---
@@ -241,15 +268,94 @@ func (h *Handler) terminateInstance(ctx context.Context, instanceID string) {
 	}
 }
 
-func (h *Handler) startInstance(ctx context.Context, instanceID string) {
+func (h *Handler) instanceTypesForAZ(az string) []string {
+	override := strings.TrimSpace(h.InstanceTypeByAZ[az])
+	if override != "" {
+		candidates := make([]string, 0, 1+len(h.InstanceTypes))
+		candidates = append(candidates, override)
+		for _, t := range h.InstanceTypes {
+			if t = strings.TrimSpace(t); t != "" && t != override {
+				candidates = append(candidates, t)
+			}
+		}
+		return candidates
+	}
+	if len(h.InstanceTypes) > 0 {
+		return h.InstanceTypes
+	}
+	if t := strings.TrimSpace(h.DefaultInstanceType); t != "" {
+		return []string{t}
+	}
+	return nil
+}
+
+func (h *Handler) startInstance(ctx context.Context, instanceID string) error {
 	_, err := h.EC2.StartInstances(ctx, &ec2.StartInstancesInput{
 		InstanceIds: []string{instanceID},
 	})
 	if err != nil {
 		log.Printf("Failed to start %s: %v", instanceID, err)
-	} else {
-		log.Printf("Started %s", instanceID)
+		return err
 	}
+	log.Printf("Started %s", instanceID)
+	return nil
+}
+
+// startNAT starts a stopped NAT instance. If StartInstances fails with a
+// capacity or instance-type error and alternative instance types are configured
+// for the AZ, it resizes the stopped instance in place with
+// ModifyInstanceAttribute and retries in preference order.
+func (h *Handler) startNAT(ctx context.Context, az string, nat *Instance) error {
+	err := h.startInstance(ctx, nat.InstanceID)
+	if err == nil {
+		return nil
+	}
+	if !isInstanceTypeFallbackError(ctx, err) {
+		return err
+	}
+
+	candidates := h.instanceTypesForAZ(az)
+	if len(candidates) == 0 {
+		return err
+	}
+
+	lastErr := err
+	triedFallback := false
+	for _, instanceType := range candidates {
+		if instanceType == "" || instanceType == nat.InstanceType {
+			continue
+		}
+		triedFallback = true
+		log.Printf("Retrying start of NAT %s in %s with fallback instance type %s", nat.InstanceID, az, instanceType)
+		_, modErr := h.EC2.ModifyInstanceAttribute(ctx, &ec2.ModifyInstanceAttributeInput{
+			InstanceId: aws.String(nat.InstanceID),
+			InstanceType: &ec2types.AttributeValue{
+				Value: aws.String(instanceType),
+			},
+		})
+		if modErr != nil {
+			log.Printf("Failed to modify NAT %s instance type to %s: %v", nat.InstanceID, instanceType, modErr)
+			lastErr = modErr
+			if !isInstanceTypeFallbackError(ctx, modErr) {
+				return modErr
+			}
+			continue
+		}
+		startErr := h.startInstance(ctx, nat.InstanceID)
+		if startErr == nil {
+			log.Printf("Started NAT %s in %s with fallback instance type %s", nat.InstanceID, az, instanceType)
+			return nil
+		}
+		lastErr = startErr
+		if !isInstanceTypeFallbackError(ctx, startErr) {
+			return startErr
+		}
+	}
+
+	if triedFallback {
+		log.Printf("All fallback instance types failed to start NAT %s in %s", nat.InstanceID, az)
+	}
+	return lastErr
 }
 
 func (h *Handler) stopInstance(ctx context.Context, instanceID string) {
@@ -542,15 +648,30 @@ func (h *Handler) waitForNATWarmup(ctx context.Context, nat *Instance) error {
 // --- Config version ---
 
 func (h *Handler) isCurrentConfig(inst *Instance) bool {
-	if h.ConfigVersion == "" {
-		return true
-	}
-	for _, t := range inst.Tags {
-		if aws.ToString(t.Key) == "ConfigVersion" {
-			return aws.ToString(t.Value) == h.ConfigVersion
+	if h.ConfigVersion != "" {
+		for _, t := range inst.Tags {
+			if aws.ToString(t.Key) == "ConfigVersion" {
+				if aws.ToString(t.Value) != h.ConfigVersion {
+					return false
+				}
+				break
+			}
 		}
 	}
-	return true // no tag to compare — assume current
+
+	if inst.InstanceType != "" && (inst.AZ != "" || len(h.InstanceTypeByAZ) == 0) {
+		candidates := h.instanceTypesForAZ(inst.AZ)
+		if len(candidates) > 0 {
+			for _, c := range candidates {
+				if c == inst.InstanceType {
+					return true
+				}
+			}
+			return false
+		}
+	}
+
+	return true
 }
 
 // --- NAT lifecycle helpers ---
@@ -564,6 +685,7 @@ func (h *Handler) resolveLT(ctx context.Context, az, vpc, slot string) (string, 
 		},
 	})
 	if err != nil {
+		log.Printf("Error resolving launch template for AZ=%s VPC=%s slot=%q: %v", az, vpc, slot, err)
 		return "", 0, err
 	}
 	if len(resp.LaunchTemplates) == 0 {
@@ -604,36 +726,32 @@ func (h *Handler) resolveLT(ctx context.Context, az, vpc, slot string) (string, 
 }
 
 func (h *Handler) createNAT(ctx context.Context, az, vpc string) string {
-	return h.createNATInSlot(ctx, az, vpc, "")
+	iid, _ := h.createNATWithErr(ctx, az, vpc)
+	return iid
 }
 
-func (h *Handler) createNATInSlot(ctx context.Context, az, vpc, slot string) string {
+func (h *Handler) createNATWithErr(ctx context.Context, az, vpc string) (string, error) {
+	return h.createNATInSlotWithErr(ctx, az, vpc, "")
+}
+
+func (h *Handler) createNATInSlotWithErr(ctx context.Context, az, vpc, slot string) (string, error) {
 	ltID, version, err := h.resolveLT(ctx, az, vpc, slot)
 	if err != nil {
-		log.Printf("Error resolving launch template for AZ=%s VPC=%s slot=%q: %v", az, vpc, slot, err)
-		return ""
+		return "", err
 	}
 	if ltID == "" {
 		log.Printf("No launch template for AZ=%s VPC=%s slot=%q", az, vpc, slot)
-		return ""
+		return "", nil
 	}
 	return h.runNATFromLT(ctx, az, slot, ltID, version)
 }
 
-func (h *Handler) runNATFromLT(ctx context.Context, az, slot, ltID string, version int64) string {
+func (h *Handler) runNATFromLT(ctx context.Context, az, slot, ltID string, version int64) (string, error) {
 	defer timed("create_nat")()
 
-	input := &ec2.RunInstancesInput{
-		LaunchTemplate: &ec2types.LaunchTemplateSpecification{
-			LaunchTemplateId: aws.String(ltID),
-		},
-		MinCount: aws.Int32(1),
-		MaxCount: aws.Int32(1),
-	}
-	if version > 0 {
-		input.LaunchTemplate.Version = aws.String(fmt.Sprintf("%d", version))
-	} else {
-		log.Printf("Launch template %s has no version metadata, using EC2 default version", ltID)
+	candidates := h.instanceTypesForAZ(az)
+	if len(candidates) == 0 {
+		candidates = []string{""}
 	}
 
 	var extraTags []ec2types.Tag
@@ -649,21 +767,56 @@ func (h *Handler) runNATFromLT(ctx context.Context, az, slot, ltID string, versi
 			Value: aws.String(slot),
 		})
 	}
-	if len(extraTags) > 0 {
-		input.TagSpecifications = []ec2types.TagSpecification{{
-			ResourceType: ec2types.ResourceTypeInstance,
-			Tags:         extraTags,
-		}}
-	}
 
-	resp, err := h.EC2.RunInstances(ctx, input)
-	if err != nil {
-		log.Printf("Failed to create NAT instance: %v", err)
-		return ""
+	for i, instanceType := range candidates {
+		input := &ec2.RunInstancesInput{
+			LaunchTemplate: &ec2types.LaunchTemplateSpecification{
+				LaunchTemplateId: aws.String(ltID),
+			},
+			MinCount: aws.Int32(1),
+			MaxCount: aws.Int32(1),
+		}
+		if version > 0 {
+			input.LaunchTemplate.Version = aws.String(fmt.Sprintf("%d", version))
+		} else if i == 0 {
+			log.Printf("Launch template %s has no version metadata, using EC2 default version", ltID)
+		}
+		if instanceType != "" {
+			input.InstanceType = ec2types.InstanceType(instanceType)
+		}
+		if len(extraTags) > 0 {
+			input.TagSpecifications = []ec2types.TagSpecification{{
+				ResourceType: ec2types.ResourceTypeInstance,
+				Tags:         extraTags,
+			}}
+		}
+
+		resp, err := h.EC2.RunInstances(ctx, input)
+		if err == nil {
+			if len(resp.Instances) == 0 {
+				log.Printf("RunInstances returned no instances in %s (slot=%q)", az, slot)
+				return "", fmt.Errorf("RunInstances returned no instances in %s (slot=%q)", az, slot)
+			}
+			iid := aws.ToString(resp.Instances[0].InstanceId)
+			if instanceType != "" {
+				log.Printf("Created NAT instance %s in %s (slot=%q, type=%s)", iid, az, slot, instanceType)
+			} else {
+				log.Printf("Created NAT instance %s in %s (slot=%q)", iid, az, slot)
+			}
+			return iid, nil
+		}
+
+		if instanceType != "" {
+			log.Printf("Failed to create NAT instance in %s (slot=%q) with type %s: %v", az, slot, instanceType, err)
+		} else {
+			log.Printf("Failed to create NAT instance in %s (slot=%q): %v", az, slot, err)
+		}
+
+		if !isInstanceTypeFallbackError(ctx, err) || i == len(candidates)-1 {
+			return "", err
+		}
 	}
-	iid := aws.ToString(resp.Instances[0].InstanceId)
-	log.Printf("Created NAT instance %s in %s (slot=%q)", iid, az, slot)
-	return iid
+	return "", nil
 }
 
 // --- Cleanup (destroy-time) ---
@@ -782,4 +935,60 @@ func isErrCode(err error, code string) bool {
 		return ae.ErrorCode() == code
 	}
 	return strings.Contains(err.Error(), code)
+}
+
+// isInstanceTypeFallbackError returns true only for recognized EC2 capacity,
+// availability, quota, or instance-type compatibility errors where trying
+// another instance type can succeed. Unrecognized or transient errors (such as
+// InternalError or ServiceUnavailable) return false to avoid unnecessary
+// retries or resizing.
+func isInstanceTypeFallbackError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+
+	fallbackCodes := []string{
+		"InsufficientInstanceCapacity",
+		"InsufficientCapacity",
+		"InsufficientHostCapacity",
+		"UnfulfillableCapacity",
+		"Unsupported",
+		"UnsupportedOperation",
+		"InvalidInstanceType",
+		"InvalidInstanceAttributeValue",
+		"InstanceLimitExceeded",
+		"VcpuLimitExceeded",
+		"MaxSpotInstanceCountExceeded",
+		"SpotMaxPriceTooLow",
+		"OptInRequired",
+	}
+	for _, code := range fallbackCodes {
+		if isErrCode(err, code) {
+			return true
+		}
+	}
+
+	// Parameter errors can indicate either an incompatible instance type or an
+	// unrelated request error; only fall back when the message explicitly
+	// points to an instance-type compatibility constraint.
+	if isErrCode(err, "InvalidParameterValue") || isErrCode(err, "InvalidParameterCombination") {
+		msg := strings.ToLower(err.Error())
+		for _, hint := range []string{
+			"instance type",
+			"instancetype",
+			"architecture",
+			"virtualization",
+			"ebs-optimized",
+			"ebs optimized",
+			"ena support",
+			"enhanced networking",
+			"nvme",
+		} {
+			if strings.Contains(msg, hint) {
+				return true
+			}
+		}
+	}
+
+	return false
 }

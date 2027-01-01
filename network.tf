@@ -110,6 +110,48 @@ resource "aws_route" "nat_route" {
   }
 }
 
+# Queue an asynchronous sweep right after apply whenever route tables, ENIs,
+# always_on_azs, CONFIG_VERSION, or instance type policy changes: replacing a
+# route table recreates aws_route.nat_route pointing at slot a, always-on AZs
+# have no EC2 event to start their NAT, and config/policy edits otherwise wait
+# for a workload event. Using async=true hands off to Lambda's durable
+# asynchronous retry queue (maximum_retry_attempts = 2) instead of failing
+# terraform apply on transient EC2 errors. Waiting on eventbridge_propagation
+# ensures follow-up NAT running events are delivered, and depending on cleanup
+# avoids colliding with reserved_concurrent_executions = 1 on initial apply.
+resource "aws_lambda_invocation" "route_reconcile" {
+  function_name = aws_lambda_function.nat_zero.function_name
+  input = jsonencode({
+    action                = "sweep"
+    async                 = true
+    always_on_azs         = sort(var.always_on_azs)
+    config_version        = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
+    default_instance_type = local.default_instance_type
+    instance_type_by_az   = var.instance_type_by_az
+    instance_types        = local.trimmed_instance_types
+    private_eni_ids = concat(
+      aws_network_interface.nat_private_network_interface[*].id,
+      aws_network_interface.nat_private_network_interface_b[*].id,
+    )
+    route_table_ids = slice(var.private_route_table_ids, 0, length(var.availability_zones))
+  })
+
+  depends_on = [
+    aws_route.nat_route,
+    aws_launch_template.nat_launch_template,
+    aws_launch_template.nat_launch_template_b,
+    aws_network_interface.nat_public_network_interface,
+    aws_network_interface.nat_private_network_interface,
+    aws_network_interface.nat_public_network_interface_b,
+    aws_network_interface.nat_private_network_interface_b,
+    aws_cloudwatch_log_group.nat_zero_logs,
+    aws_iam_role_policy.lambda_iam_policy,
+    aws_lambda_function_event_invoke_config.nat_zero_invoke_config,
+    aws_lambda_invocation.cleanup,
+    time_sleep.eventbridge_propagation,
+  ]
+}
+
 # Cleanup Lambda-created NAT instances and EIPs on terraform destroy.
 # These are not Terraform-managed, so they must be removed before the
 # ENIs and security groups can be destroyed.
@@ -120,52 +162,6 @@ resource "aws_route" "nat_route" {
 # the Lambda, waits (time_sleep), and finally removes the log group and
 # IAM resources. This prevents the cleanup invocation from recreating a
 # log group that was already destroyed.
-# Converge always-on AZs right after apply: with no workloads there is no EC2
-# event to start their NAT. Re-invoked whenever always_on_azs changes; an AZ
-# removed from the list scales down on its next event (or this sweep).
-resource "aws_lambda_invocation" "always_on_sweep" {
-  count         = length(var.always_on_azs) > 0 ? 1 : 0
-  function_name = aws_lambda_function.nat_zero.function_name
-  input         = jsonencode({ action = "sweep", always_on_azs = sort(var.always_on_azs) })
-
-  depends_on = [
-    aws_network_interface.nat_public_network_interface,
-    aws_network_interface.nat_private_network_interface,
-    aws_network_interface.nat_public_network_interface_b,
-    aws_network_interface.nat_private_network_interface_b,
-    aws_cloudwatch_log_group.nat_zero_logs,
-    aws_iam_role_policy.lambda_iam_policy,
-  ]
-}
-
-# Reconcile active NAT routes and roll outdated NATs whenever the route table
-# mapping or NAT configuration changes: replacing a route table recreates
-# aws_route.nat_route pointing at slot a, and updating instance_type/ami_id
-# bumps CONFIG_VERSION without emitting an EC2 state event.
-resource "aws_lambda_invocation" "route_reconcile" {
-  function_name = aws_lambda_function.nat_zero.function_name
-  input = jsonencode({
-    action          = "sweep"
-    route_table_ids = slice(var.private_route_table_ids, 0, length(var.availability_zones))
-    config_version  = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
-    private_eni_ids = concat(
-      aws_network_interface.nat_private_network_interface[*].id,
-      aws_network_interface.nat_private_network_interface_b[*].id,
-    )
-  })
-
-  depends_on = [
-    aws_route.nat_route,
-    aws_lambda_invocation.always_on_sweep,
-    aws_network_interface.nat_public_network_interface,
-    aws_network_interface.nat_private_network_interface,
-    aws_network_interface.nat_public_network_interface_b,
-    aws_network_interface.nat_private_network_interface_b,
-    aws_cloudwatch_log_group.nat_zero_logs,
-    aws_iam_role_policy.lambda_iam_policy,
-  ]
-}
-
 resource "aws_lambda_invocation" "cleanup" {
   function_name   = aws_lambda_function.nat_zero.function_name
   input           = jsonencode({ action = "cleanup" })

@@ -685,7 +685,10 @@ func TestFindConfiguredAZsDeduplicatesDualSlots(t *testing.T) {
 		}, nil
 	}
 	h := newTestHandler(mock)
-	azs := h.findConfiguredAZs(context.Background())
+	azs, err := h.findConfiguredAZs(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if len(azs) != 1 || azs[0] != "us-east-1a" {
 		t.Fatalf("expected deduplicated [us-east-1a], got %v", azs)
 	}

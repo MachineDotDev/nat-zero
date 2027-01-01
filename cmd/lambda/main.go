@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 )
 
 const defaultCutoverWarmup = 25 * time.Second
@@ -32,6 +33,42 @@ func parseAZSet(v string) map[string]bool {
 		}
 	}
 	return set
+}
+
+// parseInstanceTypes turns a comma-separated instance type list into a
+// deduplicated ordered slice.
+func parseInstanceTypes(v string) []string {
+	seen := map[string]bool{}
+	var types []string
+	for _, t := range strings.Split(v, ",") {
+		if t = strings.TrimSpace(t); t != "" && !seen[t] {
+			seen[t] = true
+			types = append(types, t)
+		}
+	}
+	return types
+}
+
+// parseInstanceTypeByAZ parses the JSON AZ -> primary instance type override map.
+func parseInstanceTypeByAZ(v string) map[string]string {
+	m := map[string]string{}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return m
+	}
+	var raw map[string]string
+	if err := json.Unmarshal([]byte(v), &raw); err != nil {
+		log.Printf("Warning: invalid INSTANCE_TYPE_BY_AZ JSON: %v", err)
+		return m
+	}
+	for az, t := range raw {
+		az = strings.TrimSpace(az)
+		t = strings.TrimSpace(t)
+		if az != "" && t != "" {
+			m[az] = t
+		}
+	}
+	return m
 }
 
 // parseRouteTableMap parses the JSON AZ -> route table ID mapping.
@@ -68,16 +105,21 @@ func main() {
 	}
 
 	h := &Handler{
-		EC2:            ec2.NewFromConfig(cfg),
-		NATTagKey:      envOr("NAT_TAG_KEY", "nat-zero:managed"),
-		NATTagValue:    envOr("NAT_TAG_VALUE", "true"),
-		IgnoreTagKey:   envOr("IGNORE_TAG_KEY", "nat-zero:ignore"),
-		IgnoreTagValue: envOr("IGNORE_TAG_VALUE", "true"),
-		TargetVPC:      os.Getenv("TARGET_VPC_ID"),
-		ConfigVersion:  os.Getenv("CONFIG_VERSION"),
-		AlwaysOnAZs:    parseAZSet(os.Getenv("ALWAYS_ON_AZS")),
-		RouteTableByAZ: parseRouteTableMap(os.Getenv("ROUTE_TABLE_BY_AZ")),
-		CutoverWarmup:  parseCutoverWarmup(os.Getenv("CUTOVER_WARMUP_SECONDS")),
+		EC2:                 ec2.NewFromConfig(cfg),
+		Lambda:              awslambda.NewFromConfig(cfg),
+		FunctionName:        os.Getenv("AWS_LAMBDA_FUNCTION_NAME"),
+		NATTagKey:           envOr("NAT_TAG_KEY", "nat-zero:managed"),
+		NATTagValue:         envOr("NAT_TAG_VALUE", "true"),
+		IgnoreTagKey:        envOr("IGNORE_TAG_KEY", "nat-zero:ignore"),
+		IgnoreTagValue:      envOr("IGNORE_TAG_VALUE", "true"),
+		TargetVPC:           os.Getenv("TARGET_VPC_ID"),
+		ConfigVersion:       os.Getenv("CONFIG_VERSION"),
+		AlwaysOnAZs:         parseAZSet(os.Getenv("ALWAYS_ON_AZS")),
+		RouteTableByAZ:      parseRouteTableMap(os.Getenv("ROUTE_TABLE_BY_AZ")),
+		CutoverWarmup:       parseCutoverWarmup(os.Getenv("CUTOVER_WARMUP_SECONDS")),
+		DefaultInstanceType: strings.TrimSpace(os.Getenv("DEFAULT_INSTANCE_TYPE")),
+		InstanceTypes:       parseInstanceTypes(os.Getenv("INSTANCE_TYPES")),
+		InstanceTypeByAZ:    parseInstanceTypeByAZ(os.Getenv("INSTANCE_TYPE_BY_AZ")),
 	}
 
 	lambda.Start(h.HandleRequest)

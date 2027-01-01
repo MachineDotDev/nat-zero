@@ -597,6 +597,81 @@ func TestNatZero(t *testing.T) {
 		return
 	}
 
+	// ── Phase 4b: Instance type fallback on incompatible primary type ───
+	// Configures an ordered instance_types list whose preferred first entry
+	// (t3.nano, x86_64) is incompatible with the arm64 NAT Zero AMI, proving
+	// live AWS RunInstances fallback to the second entry during blue/green
+	// cutover and verifying isCurrentConfig keeps the running fallback NAT.
+
+	if !runPhase("NATInstanceTypeFallback", func(t *testing.T) {
+		require.NotEmpty(t, activeWorkloadID, "fallback phase requires an active workload")
+
+		currentNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "current NAT running with EIP before fallback")
+		oldNatID := aws.StringValue(currentNat.InstanceId)
+		oldSlot := natTagValueByKey(currentNat, "NatSlot")
+		require.NotEmpty(t, oldNatID, "current NAT should have an instance id")
+
+		fallbackTargetType := "c8gn.medium"
+		if expectedInstanceType == "c8gn.medium" {
+			fallbackTargetType = "c7g.medium"
+		}
+		t.Logf("Configuring instance_types=[t3.nano, %s] to verify live RunInstances fallback (old NAT %s slot=%s)",
+			fallbackTargetType, oldNatID, oldSlot)
+
+		applyStart := time.Now()
+		opts.Vars["nat_instance_types"] = []string{"t3.nano", fallbackTargetType}
+		terraform.Apply(t, opts)
+		record("Terraform apply (instance_types fallback)", time.Since(applyStart))
+
+		invokeLambda(t, lambdaClient, lambdaName, map[string]string{
+			"instance_id": activeWorkloadID,
+			"state":       "running",
+		})
+
+		fallbackStart := time.Now()
+		waitForInstanceTerminated(t, ec2Client, oldNatID)
+		replacementNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "fallback NAT running with EIP")
+		record("Instance type fallback blue/green cutover", time.Since(fallbackStart))
+
+		newNatID := aws.StringValue(replacementNat.InstanceId)
+		newNatEIP := natPublicIP(replacementNat)
+		newSlot := natTagValueByKey(replacementNat, "NatSlot")
+		require.NotEqual(t, oldNatID, newNatID, "fallback NAT should be a new instance")
+		require.Equal(t, fallbackTargetType, aws.StringValue(replacementNat.InstanceType),
+			"NAT should fall back from incompatible t3.nano to %s", fallbackTargetType)
+		require.NotEmpty(t, newNatEIP, "fallback NAT should have a public IP")
+		if oldSlot != "" {
+			assert.NotEqual(t, oldSlot, newSlot, "fallback replacement should switch to alternate NatSlot")
+		}
+		assertRouteTableEntry(t, ec2Client, vpcID, replacementNat)
+
+		// Re-invoke reconciler and verify the running fallback NAT is treated
+		// as current config (no duplicate replacement launched).
+		invokeLambda(t, lambdaClient, lambdaName, map[string]string{
+			"instance_id": activeWorkloadID,
+			"state":       "running",
+		})
+		activeNATs := findNATInstancesInState(t, ec2Client, vpcID, []string{"pending", "running"})
+		require.Len(t, activeNATs, 1, "reconciler must keep the running fallback NAT without launching another")
+		require.Equal(t, newNatID, aws.StringValue(activeNATs[0].InstanceId),
+			"active NAT should remain the fallback NAT instance")
+
+		// Confirm real internet egress through the fallback NAT.
+		wlStart := time.Now()
+		fallbackWorkloadID := launchWorkload(t, ec2Client, privateSubnet, amiID, runID, profileName, queueURL)
+		record("Launch workload instance (fallback)", time.Since(wlStart))
+		activeWorkloadID = fallbackWorkloadID
+
+		egressStart := time.Now()
+		msg := waitForEgress(t, sqsClient, queueURL, 4*time.Minute)
+		record("Wait for workload egress IP (fallback)", time.Since(egressStart))
+		assert.Equal(t, newNatEIP, msg.EgressIP, "workload egress IP should match fallback NAT EIP")
+
+		expectedInstanceType = fallbackTargetType
+	}) {
+		return
+	}
+
 	// ── Phase 5: NAT replacement on AMI update ─────────────────────────
 
 	if !runPhase("NATAMIUpgrade", func(t *testing.T) {

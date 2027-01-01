@@ -1,3 +1,5 @@
+data "aws_caller_identity" "current" {}
+
 resource "aws_iam_role" "nat_instance_role" {
   name_prefix = var.name
   assume_role_policy = jsonencode({
@@ -62,13 +64,24 @@ resource "aws_iam_role_policy" "lambda_iam_policy" {
         Resource = [for id in slice(var.private_route_table_ids, 0, length(var.availability_zones)) : "arn:*:ec2:*:*:route-table/${id}"]
       },
       {
-        Sid    = "EC2RunInstances"
-        Effect = "Allow"
-        Action = [
-          "ec2:RunInstances",
-          "ec2:CreateTags",
-        ]
+        Sid      = "EC2RunInstances"
+        Effect   = "Allow"
+        Action   = ["ec2:RunInstances"]
         Resource = "*"
+      },
+      {
+        Sid      = "EC2CreateTagsOnCreate"
+        Effect   = "Allow"
+        Action   = ["ec2:CreateTags"]
+        Resource = "*"
+        Condition = {
+          StringEquals = {
+            "ec2:CreateAction" = [
+              "RunInstances",
+              "AllocateAddress",
+            ]
+          }
+        }
       },
       {
         Sid    = "EC2ManageNatInstances"
@@ -77,6 +90,7 @@ resource "aws_iam_role_policy" "lambda_iam_policy" {
           "ec2:StartInstances",
           "ec2:StopInstances",
           "ec2:TerminateInstances",
+          "ec2:ModifyInstanceAttribute",
         ]
         Resource = "*"
         Condition = {
@@ -101,6 +115,12 @@ resource "aws_iam_role_policy" "lambda_iam_policy" {
         Effect   = "Allow"
         Action   = "iam:PassRole"
         Resource = aws_iam_role.nat_instance_role.arn
+      },
+      {
+        Sid      = "LambdaAsyncSweepSelfInvoke"
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = "arn:*:lambda:*:${data.aws_caller_identity.current.account_id}:function:${var.name}-nat-zero"
       },
       ], var.enable_logging ? [{
         Sid    = "CloudWatchLogs"
