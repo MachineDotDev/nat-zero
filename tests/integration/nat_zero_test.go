@@ -51,6 +51,122 @@ fi
 `, queueURL)))
 }
 
+// cutoverProbeUserData generates a userdata script that continuously polls
+// checkip.amazonaws.com every ~250ms across a live blue/green NAT replacement.
+// Once 5 consecutive probes succeed on the initial NAT EIP, it posts a
+// "probe_ready" message to SQS, continues probing through the cutover until 10
+// consecutive probes succeed on the replacement NAT's EIP, and posts a
+// "cutover_report" JSON summary with failure counts and worst-case outage ms.
+func cutoverProbeUserData(queueURL string) string {
+	return base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf(`#!/bin/bash
+TOKEN=$(curl -sf -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+IID=$(curl -sf -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+REGION=$(curl -sf -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/region)
+
+# Wait for 5 consecutive successes on the initial NAT before signaling ready.
+OLD_IP=""
+READY_STREAK=0
+for i in $(seq 1 120); do
+  IP=$(curl -sf --max-time 2 https://checkip.amazonaws.com | tr -d '[:space:]')
+  if [ -n "$IP" ]; then
+    if [ -z "$OLD_IP" ] || [ "$IP" = "$OLD_IP" ]; then
+      OLD_IP="$IP"
+      READY_STREAK=$((READY_STREAK + 1))
+      if [ "$READY_STREAK" -ge 5 ]; then
+        break
+      fi
+    else
+      OLD_IP="$IP"
+      READY_STREAK=1
+    fi
+  else
+    READY_STREAK=0
+  fi
+  sleep 0.5
+done
+
+if [ "$READY_STREAK" -lt 5 ] || [ -z "$OLD_IP" ]; then
+  echo "Failed to reach 5 consecutive baseline successes on old NAT (streak=$READY_STREAK old_ip=$OLD_IP)" >&2
+  exit 1
+fi
+
+READY_MSG=$(printf '{"type":"probe_ready","instance_id":"%%s","old_ip":"%%s"}' "$IID" "$OLD_IP")
+aws sqs send-message --queue-url "%s" --message-body "$READY_MSG" --region "$REGION"
+
+# Continuously probe new-connection egress across the blue/green cutover.
+TOTAL=0
+OK=0
+FAIL=0
+CONSEC_FAIL=0
+MAX_CONSEC_FAIL=0
+OUTAGE_START_MS=0
+MAX_OUTAGE_MS=0
+NEW_IP=""
+NEW_IP_STREAK=0
+CUTOVER_COMPLETE=false
+DEADLINE_S=$(($(date +%%s) + 210))
+
+while [ "$(date +%%s)" -lt "$DEADLINE_S" ]; do
+  PROBE_START_MS=$(($(date +%%s%%N)/1000000))
+  IP=$(curl -sf --max-time 2 https://checkip.amazonaws.com | tr -d '[:space:]')
+  NOW_MS=$(($(date +%%s%%N)/1000000))
+  TOTAL=$((TOTAL + 1))
+
+  if [ -n "$IP" ]; then
+    OK=$((OK + 1))
+    if [ "$OUTAGE_START_MS" -gt 0 ]; then
+      GAP=$((NOW_MS - OUTAGE_START_MS))
+      if [ "$GAP" -gt "$MAX_OUTAGE_MS" ]; then
+        MAX_OUTAGE_MS=$GAP
+      fi
+      OUTAGE_START_MS=0
+    fi
+    CONSEC_FAIL=0
+
+    if [ "$IP" != "$OLD_IP" ]; then
+      if [ -z "$NEW_IP" ] || [ "$IP" = "$NEW_IP" ]; then
+        NEW_IP="$IP"
+        NEW_IP_STREAK=$((NEW_IP_STREAK + 1))
+        if [ "$NEW_IP_STREAK" -ge 10 ]; then
+          CUTOVER_COMPLETE=true
+          break
+        fi
+      else
+        NEW_IP="$IP"
+        NEW_IP_STREAK=1
+      fi
+    else
+      NEW_IP_STREAK=0
+    fi
+  else
+    FAIL=$((FAIL + 1))
+    CONSEC_FAIL=$((CONSEC_FAIL + 1))
+    NEW_IP_STREAK=0
+    if [ "$CONSEC_FAIL" -gt "$MAX_CONSEC_FAIL" ]; then
+      MAX_CONSEC_FAIL=$CONSEC_FAIL
+    fi
+    if [ "$OUTAGE_START_MS" -eq 0 ]; then
+      OUTAGE_START_MS=$PROBE_START_MS
+    fi
+  fi
+
+  sleep 0.25
+done
+
+if [ "$OUTAGE_START_MS" -gt 0 ]; then
+  END_MS=$(($(date +%%s%%N)/1000000))
+  GAP=$((END_MS - OUTAGE_START_MS))
+  if [ "$GAP" -gt "$MAX_OUTAGE_MS" ]; then
+    MAX_OUTAGE_MS=$GAP
+  fi
+fi
+
+REPORT_MSG=$(printf '{"type":"cutover_report","instance_id":"%%s","old_ip":"%%s","new_ip":"%%s","total_probes":%%d,"succeeded_probes":%%d,"failed_probes":%%d,"max_consecutive_failures":%%d,"max_outage_ms":%%d,"new_ip_streak":%%d,"cutover_complete":%%s}' \
+  "$IID" "$OLD_IP" "$NEW_IP" "$TOTAL" "$OK" "$FAIL" "$MAX_CONSEC_FAIL" "$MAX_OUTAGE_MS" "$NEW_IP_STREAK" "$CUTOVER_COMPLETE")
+aws sqs send-message --queue-url "%s" --message-body "$REPORT_MSG" --region "$REGION"
+`, queueURL, queueURL)))
+}
+
 // phase records the name and duration of a test phase for the timing summary.
 type phase struct {
 	name     string
@@ -370,7 +486,193 @@ func TestNatZero(t *testing.T) {
 		return
 	}
 
-	// ── Phase 4: NAT replacement on AMI update ─────────────────────────
+	// ── Phase 4: Blue/green instance-type cutover with continuous traffic ──
+	// Upgrades the running NAT instance type in-place using the second ENI slot
+	// while a workload continuously probes internet egress every ~250ms, proving
+	// zero or minimal traffic loss during the cutover.
+
+	if !runPhase("NATBlueGreenCutover", func(t *testing.T) {
+		require.NotEmpty(t, activeWorkloadID, "blue/green cutover phase requires an active workload")
+
+		currentNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "current NAT running with EIP before blue/green")
+		oldNatID := aws.StringValue(currentNat.InstanceId)
+		oldNatEIP := natPublicIP(currentNat)
+		oldSlot := natTagValueByKey(currentNat, "NatSlot")
+		require.NotEmpty(t, oldNatID, "current NAT should have an instance id")
+		require.NotEmpty(t, oldNatEIP, "current NAT should have a public IP")
+
+		targetInstanceType := "c7g.medium"
+		if expectedInstanceType == "c7g.medium" {
+			targetInstanceType = "c8gn.medium"
+		}
+		t.Logf("Blue/green upgrading NAT %s (slot=%s, ip=%s) from %s to %s",
+			oldNatID, oldSlot, oldNatEIP, expectedInstanceType, targetInstanceType)
+
+		// Launch continuous-probe workload and wait until steady traffic is flowing through oldNat.
+		probeStart := time.Now()
+		probeWorkloadID := launchWorkloadWithUserData(
+			t, ec2Client, privateSubnet, amiID, runID, profileName, cutoverProbeUserData(queueURL),
+		)
+		record("Launch cutover probe workload", time.Since(probeStart))
+		t.Logf("Launched continuous-probe workload %s", probeWorkloadID)
+
+		readyStart := time.Now()
+		readyMsg := waitForCutoverMessage(t, sqsClient, queueURL, "probe_ready", 3*time.Minute)
+		record("Wait for probe workload ready", time.Since(readyStart))
+		require.Equal(t, oldNatEIP, readyMsg.OldIP, "probe should initially egress via old NAT EIP")
+		t.Logf("Probe confirmed steady egress via old NAT EIP %s; triggering blue/green apply", readyMsg.OldIP)
+
+		applyStart := time.Now()
+		opts.Vars["nat_instance_type"] = targetInstanceType
+		terraform.Apply(t, opts)
+		expectedInstanceType = terraform.Output(t, opts, "nat_instance_type")
+		require.Equal(t, targetInstanceType, expectedInstanceType, "fixture output should reflect upgraded instance type")
+		record("Terraform apply (blue/green instance type)", time.Since(applyStart))
+
+		// Trigger reconciler to start blue/green replacement while traffic is flowing.
+		invokeStart := time.Now()
+		invokeLambda(t, lambdaClient, lambdaName, map[string]string{
+			"instance_id": probeWorkloadID,
+			"state":       "running",
+		})
+		record("Lambda invoke (blue/green launch)", time.Since(invokeStart))
+
+		// Wait for the replacement NAT to come up and take over while oldNat terminates.
+		cutoverStart := time.Now()
+		waitForInstanceTerminated(t, ec2Client, oldNatID)
+		replacementNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "blue/green replacement NAT running with EIP")
+		record("Blue/green cutover + old NAT termination", time.Since(cutoverStart))
+
+		newNatID := aws.StringValue(replacementNat.InstanceId)
+		newNatEIP := natPublicIP(replacementNat)
+		newSlot := natTagValueByKey(replacementNat, "NatSlot")
+		require.NotEqual(t, oldNatID, newNatID, "replacement NAT should be a new instance")
+		require.Equal(t, targetInstanceType, aws.StringValue(replacementNat.InstanceType), "replacement NAT should use upgraded instance type")
+		require.NotEmpty(t, newNatEIP, "replacement NAT should have a public IP")
+		require.NotEqual(t, oldNatEIP, newNatEIP, "replacement NAT should use a fresh EIP")
+		if oldSlot != "" {
+			assert.NotEqual(t, oldSlot, newSlot, "blue/green replacement should switch to alternate NatSlot")
+		}
+		assertRouteTableEntry(t, ec2Client, vpcID, replacementNat)
+
+		// Verify only 1 NAT EIP remains (old NAT's EIP was released).
+		retry.DoWithRetry(t, "single NAT EIP after blue/green", 12, 3*time.Second, func() (string, error) {
+			out, err := ec2Client.DescribeAddresses(&ec2.DescribeAddressesInput{
+				Filters: []*ec2.Filter{
+					{Name: aws.String(fmt.Sprintf("tag:%s", natTagKey)),
+						Values: []*string{aws.String(natTagValue)}},
+				},
+			})
+			if err != nil {
+				return "", err
+			}
+			if len(out.Addresses) != 1 {
+				return "", fmt.Errorf("expected 1 NAT EIP after blue/green, found %d", len(out.Addresses))
+			}
+			if aws.StringValue(out.Addresses[0].PublicIp) != newNatEIP {
+				return "", fmt.Errorf("expected remaining EIP %s, got %s", newNatEIP, aws.StringValue(out.Addresses[0].PublicIp))
+			}
+			return "OK", nil
+		})
+
+		// Collect continuous traffic report from the probe workload.
+		reportStart := time.Now()
+		report := waitForCutoverMessage(t, sqsClient, queueURL, "cutover_report", 3*time.Minute)
+		record("Wait for cutover traffic report", time.Since(reportStart))
+		t.Logf("Blue/green traffic report: old_ip=%s new_ip=%s total=%d ok=%d fail=%d max_consec_fail=%d max_outage_ms=%d new_ip_streak=%d complete=%v",
+			report.OldIP, report.NewIP, report.TotalProbes, report.SucceededProbes,
+			report.FailedProbes, report.MaxConsecutiveFailures, report.MaxOutageMs,
+			report.NewIPStreak, report.CutoverComplete)
+
+		require.True(t, report.CutoverComplete, "probe must observe 10 consecutive successes on replacement NAT")
+		require.GreaterOrEqual(t, report.NewIPStreak, 10, "probe must finish with >= 10 consecutive successes on replacement NAT")
+		require.Equal(t, oldNatEIP, report.OldIP, "probe old_ip should match pre-cutover NAT EIP")
+		require.Equal(t, newNatEIP, report.NewIP, "probe new_ip should match post-cutover NAT EIP")
+		require.GreaterOrEqual(t, report.SucceededProbes, 20, "probe should record continuous successful traffic across the cutover")
+		assert.LessOrEqual(t, report.MaxConsecutiveFailures, 2,
+			"blue/green cutover should lose at most 2 consecutive probes (not a 30s+ blackout)")
+		assert.LessOrEqual(t, report.MaxOutageMs, int64(5000),
+			"blue/green cutover outage should be <= 5000ms (proving make-before-break cutover)")
+	}) {
+		return
+	}
+
+	// ── Phase 4b: Instance type fallback on incompatible primary type ───
+	// Configures an ordered instance_types list whose preferred first entry
+	// (t3.nano, x86_64) is incompatible with the arm64 NAT Zero AMI, proving
+	// live AWS RunInstances fallback to the second entry during blue/green
+	// cutover and verifying isCurrentConfig keeps the running fallback NAT.
+
+	if !runPhase("NATInstanceTypeFallback", func(t *testing.T) {
+		require.NotEmpty(t, activeWorkloadID, "fallback phase requires an active workload")
+
+		currentNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "current NAT running with EIP before fallback")
+		oldNatID := aws.StringValue(currentNat.InstanceId)
+		oldSlot := natTagValueByKey(currentNat, "NatSlot")
+		require.NotEmpty(t, oldNatID, "current NAT should have an instance id")
+
+		fallbackTargetType := "c8gn.medium"
+		if expectedInstanceType == "c8gn.medium" {
+			fallbackTargetType = "c7g.medium"
+		}
+		t.Logf("Configuring instance_types=[t3.nano, %s] to verify live RunInstances fallback (old NAT %s slot=%s)",
+			fallbackTargetType, oldNatID, oldSlot)
+
+		applyStart := time.Now()
+		opts.Vars["nat_instance_types"] = []string{"t3.nano", fallbackTargetType}
+		terraform.Apply(t, opts)
+		record("Terraform apply (instance_types fallback)", time.Since(applyStart))
+
+		invokeLambda(t, lambdaClient, lambdaName, map[string]string{
+			"instance_id": activeWorkloadID,
+			"state":       "running",
+		})
+
+		fallbackStart := time.Now()
+		waitForInstanceTerminated(t, ec2Client, oldNatID)
+		replacementNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "fallback NAT running with EIP")
+		record("Instance type fallback blue/green cutover", time.Since(fallbackStart))
+
+		newNatID := aws.StringValue(replacementNat.InstanceId)
+		newNatEIP := natPublicIP(replacementNat)
+		newSlot := natTagValueByKey(replacementNat, "NatSlot")
+		require.NotEqual(t, oldNatID, newNatID, "fallback NAT should be a new instance")
+		require.Equal(t, fallbackTargetType, aws.StringValue(replacementNat.InstanceType),
+			"NAT should fall back from incompatible t3.nano to %s", fallbackTargetType)
+		require.NotEmpty(t, newNatEIP, "fallback NAT should have a public IP")
+		if oldSlot != "" {
+			assert.NotEqual(t, oldSlot, newSlot, "fallback replacement should switch to alternate NatSlot")
+		}
+		assertRouteTableEntry(t, ec2Client, vpcID, replacementNat)
+
+		// Re-invoke reconciler and verify the running fallback NAT is treated
+		// as current config (no duplicate replacement launched).
+		invokeLambda(t, lambdaClient, lambdaName, map[string]string{
+			"instance_id": activeWorkloadID,
+			"state":       "running",
+		})
+		activeNATs := findNATInstancesInState(t, ec2Client, vpcID, []string{"pending", "running"})
+		require.Len(t, activeNATs, 1, "reconciler must keep the running fallback NAT without launching another")
+		require.Equal(t, newNatID, aws.StringValue(activeNATs[0].InstanceId),
+			"active NAT should remain the fallback NAT instance")
+
+		// Confirm real internet egress through the fallback NAT.
+		wlStart := time.Now()
+		fallbackWorkloadID := launchWorkload(t, ec2Client, privateSubnet, amiID, runID, profileName, queueURL)
+		record("Launch workload instance (fallback)", time.Since(wlStart))
+		activeWorkloadID = fallbackWorkloadID
+
+		egressStart := time.Now()
+		msg := waitForEgress(t, sqsClient, queueURL, 4*time.Minute)
+		record("Wait for workload egress IP (fallback)", time.Since(egressStart))
+		assert.Equal(t, newNatEIP, msg.EgressIP, "workload egress IP should match fallback NAT EIP")
+
+		expectedInstanceType = fallbackTargetType
+	}) {
+		return
+	}
+
+	// ── Phase 5: NAT replacement on AMI update ─────────────────────────
 
 	if !runPhase("NATAMIUpgrade", func(t *testing.T) {
 		if updatedNatAMI == "" {
@@ -381,12 +683,13 @@ func TestNatZero(t *testing.T) {
 		currentNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "current NAT running with EIP")
 		oldNatID := aws.StringValue(currentNat.InstanceId)
 		oldNatAMI := aws.StringValue(currentNat.ImageId)
+		oldSlot := natTagValueByKey(currentNat, "NatSlot")
 		require.NotEmpty(t, oldNatID, "current NAT should have an instance id")
 		require.NotEmpty(t, oldNatAMI, "current NAT should have an AMI id")
 		if oldNatAMI == updatedNatAMI {
 			t.Skipf("current NAT already uses target AMI %s", updatedNatAMI)
 		}
-		t.Logf("Updating NAT AMI from %s to %s", oldNatAMI, updatedNatAMI)
+		t.Logf("Updating NAT AMI from %s to %s (current slot=%s)", oldNatAMI, updatedNatAMI, oldSlot)
 
 		applyStart := time.Now()
 		opts.Vars["nat_ami_id"] = updatedNatAMI
@@ -404,9 +707,6 @@ func TestNatZero(t *testing.T) {
 		waitForInstanceTerminated(t, ec2Client, oldNatID)
 		record("Wait for outdated NAT terminated", time.Since(waitTermStart))
 
-		// The old NAT termination emits the next EventBridge signal. That
-		// should drive creation of the replacement NAT without another manual
-		// invoke, which would race the single-concurrency reconciler.
 		replacementStart := time.Now()
 		replacementNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "replacement NAT running with EIP")
 		record("Wait for replacement NAT running with EIP", time.Since(replacementStart))
@@ -414,6 +714,10 @@ func TestNatZero(t *testing.T) {
 		require.NotEqual(t, oldNatID, aws.StringValue(replacementNat.InstanceId), "replacement NAT should be a new instance")
 		require.Equal(t, updatedNatAMI, aws.StringValue(replacementNat.ImageId), "replacement NAT should use updated AMI")
 		require.Equal(t, expectedInstanceType, aws.StringValue(replacementNat.InstanceType), "replacement NAT should use configured nat_instance_type")
+		if oldSlot != "" {
+			assert.NotEqual(t, oldSlot, natTagValueByKey(replacementNat, "NatSlot"), "AMI upgrade should rotate back to the alternate slot")
+		}
+		assertRouteTableEntry(t, ec2Client, vpcID, replacementNat)
 
 		replacementEIP := natPublicIP(replacementNat)
 		require.NotEmpty(t, replacementEIP, "replacement NAT should have a public IP")
@@ -788,7 +1092,21 @@ func natPublicIP(nat *ec2.Instance) string {
 	return ""
 }
 
+func natTagValueByKey(nat *ec2.Instance, key string) string {
+	for _, tag := range nat.Tags {
+		if aws.StringValue(tag.Key) == key {
+			return aws.StringValue(tag.Value)
+		}
+	}
+	return ""
+}
+
 func launchWorkload(t *testing.T, c *ec2.EC2, subnet, ami, runID, profile, queueURL string) string {
+	t.Helper()
+	return launchWorkloadWithUserData(t, c, subnet, ami, runID, profile, userDataScript(queueURL))
+}
+
+func launchWorkloadWithUserData(t *testing.T, c *ec2.EC2, subnet, ami, runID, profile, encodedUserData string) string {
 	t.Helper()
 	out, err := c.RunInstances(&ec2.RunInstancesInput{
 		ImageId:      aws.String(ami),
@@ -796,7 +1114,7 @@ func launchWorkload(t *testing.T, c *ec2.EC2, subnet, ami, runID, profile, queue
 		SubnetId:     aws.String(subnet),
 		MinCount:     aws.Int64(1),
 		MaxCount:     aws.Int64(1),
-		UserData:     aws.String(userDataScript(queueURL)),
+		UserData:     aws.String(encodedUserData),
 		IamInstanceProfile: &ec2.IamInstanceProfileSpecification{
 			Name: aws.String(profile),
 		},
@@ -810,6 +1128,48 @@ func launchWorkload(t *testing.T, c *ec2.EC2, subnet, ami, runID, profile, queue
 	})
 	require.NoError(t, err)
 	return aws.StringValue(out.Instances[0].InstanceId)
+}
+
+// cutoverMessage is the JSON payload sent by the continuous cutover probe workload.
+type cutoverMessage struct {
+	Type                   string `json:"type"`
+	InstanceID             string `json:"instance_id"`
+	OldIP                  string `json:"old_ip"`
+	NewIP                  string `json:"new_ip"`
+	TotalProbes            int    `json:"total_probes"`
+	SucceededProbes        int    `json:"succeeded_probes"`
+	FailedProbes           int    `json:"failed_probes"`
+	MaxConsecutiveFailures int    `json:"max_consecutive_failures"`
+	MaxOutageMs            int64  `json:"max_outage_ms"`
+	NewIPStreak            int    `json:"new_ip_streak"`
+	CutoverComplete        bool   `json:"cutover_complete"`
+}
+
+func waitForCutoverMessage(t *testing.T, client *sqs.SQS, queueURL, expectedType string, timeout time.Duration) cutoverMessage {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		out, err := client.ReceiveMessage(&sqs.ReceiveMessageInput{
+			QueueUrl:            aws.String(queueURL),
+			MaxNumberOfMessages: aws.Int64(1),
+			WaitTimeSeconds:     aws.Int64(20),
+		})
+		require.NoError(t, err)
+		if len(out.Messages) > 0 {
+			client.DeleteMessage(&sqs.DeleteMessageInput{
+				QueueUrl:      aws.String(queueURL),
+				ReceiptHandle: out.Messages[0].ReceiptHandle,
+			})
+			var msg cutoverMessage
+			require.NoError(t, json.Unmarshal([]byte(aws.StringValue(out.Messages[0].Body)), &msg))
+			if msg.Type == expectedType {
+				return msg
+			}
+			t.Logf("Ignoring SQS message of type %q while waiting for %q", msg.Type, expectedType)
+		}
+	}
+	t.Fatalf("timed out waiting for %q message on SQS queue %s", expectedType, queueURL)
+	return cutoverMessage{} // unreachable
 }
 
 // egressMessage is the JSON payload the workload sends to SQS on connectivity.

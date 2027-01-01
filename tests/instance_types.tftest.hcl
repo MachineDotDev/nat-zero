@@ -48,6 +48,11 @@ run "empty_instance_types_preserves_legacy_behavior" {
   }
 
   assert {
+    condition     = aws_launch_template.nat_launch_template_b[0].instance_type == "c8gn.medium"
+    error_message = "Slot-b launch template should use instance_type when instance_types is empty"
+  }
+
+  assert {
     condition     = aws_lambda_function.nat_zero.environment[0].variables["DEFAULT_INSTANCE_TYPE"] == "c8gn.medium"
     error_message = "DEFAULT_INSTANCE_TYPE should pass the legacy default type for empty-list validation"
   }
@@ -137,6 +142,11 @@ run "adding_fallbacks_preserves_config_version_for_same_preferred_type" {
   }
 
   assert {
+    condition     = aws_launch_template.nat_launch_template_b[0].instance_type == "c8gn.medium" && aws_launch_template.nat_launch_template_b[2].instance_type == "c8gn.medium"
+    error_message = "Slot-b launch templates should also use first entry from instance_types"
+  }
+
+  assert {
     condition     = aws_lambda_function.nat_zero.environment[0].variables["INSTANCE_TYPES"] == "c8gn.medium,c7g.medium,t4g.small"
     error_message = "INSTANCE_TYPES must pass ordered fallback list once without per-AZ duplication"
   }
@@ -163,8 +173,8 @@ run "changing_preferred_type_in_instance_types_updates_config_version" {
   }
 
   assert {
-    condition     = aws_launch_template.nat_launch_template[0].instance_type == "c7g.medium"
-    error_message = "Launch template should use updated preferred type from instance_types"
+    condition     = aws_launch_template.nat_launch_template[0].instance_type == "c7g.medium" && aws_launch_template.nat_launch_template_b[0].instance_type == "c7g.medium"
+    error_message = "Both slot-a and slot-b launch templates should use updated preferred type from instance_types"
   }
 
   assert {
@@ -214,13 +224,13 @@ run "combines_instance_types_with_per_az_override" {
   }
 
   assert {
-    condition     = aws_launch_template.nat_launch_template[0].instance_type == "c8gn.medium"
-    error_message = "eu-south-2a should prefer c8gn.medium"
+    condition     = aws_launch_template.nat_launch_template[0].instance_type == "c8gn.medium" && aws_launch_template.nat_launch_template_b[0].instance_type == "c8gn.medium"
+    error_message = "eu-south-2a slot-a and slot-b should prefer c8gn.medium"
   }
 
   assert {
-    condition     = aws_launch_template.nat_launch_template[2].instance_type == "c7g.medium"
-    error_message = "eu-south-2c should prefer its instance_type_by_az override"
+    condition     = aws_launch_template.nat_launch_template[2].instance_type == "c7g.medium" && aws_launch_template.nat_launch_template_b[2].instance_type == "c7g.medium"
+    error_message = "eu-south-2c slot-a and slot-b should prefer its instance_type_by_az override"
   }
 
   assert {

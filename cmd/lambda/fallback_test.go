@@ -807,3 +807,175 @@ func TestStartNATFallback(t *testing.T) {
 		})
 	})
 }
+
+func TestBlueGreenReplacementWithFallback(t *testing.T) {
+	workTags := []ec2types.Tag{{Key: aws.String("App"), Value: aws.String("web")}}
+
+	t.Run("replacement falls back across instance types on alternate slot preserving NatSlot and ConfigVersion tags", func(t *testing.T) {
+		mock := &mockEC2{}
+		workInst := makeTestInstance("i-work1", "running", testVPC, testAZ, workTags, nil)
+		oldNAT := makeTestInstance("i-nat-old", "running", testVPC, testAZ, []ec2types.Tag{
+			{Key: aws.String("nat-zero:managed"), Value: aws.String("true")},
+			{Key: aws.String("ConfigVersion"), Value: aws.String("v1")},
+			{Key: aws.String("NatSlot"), Value: aws.String("a")},
+		}, makeDualENIs("eni-pub-a", "eni-priv-a", "1.1.1.1"))
+		oldNAT.InstanceType = ec2types.InstanceType("c8gn.medium")
+
+		mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+			if len(params.InstanceIds) > 0 {
+				return describeResponse(workInst), nil
+			}
+			for _, f := range params.Filters {
+				if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+					return describeResponse(oldNAT), nil
+				}
+			}
+			return describeResponse(workInst), nil
+		}
+		mock.DescribeLaunchTemplatesFn = func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
+			return &ec2.DescribeLaunchTemplatesOutput{LaunchTemplates: dualSlotLaunchTemplates(testAZ)}, nil
+		}
+
+		var tried []string
+		mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+			if aws.ToString(params.LaunchTemplate.LaunchTemplateId) != "lt-slot-b" {
+				t.Errorf("expected replacement on lt-slot-b, got %q", aws.ToString(params.LaunchTemplate.LaunchTemplateId))
+			}
+			if len(params.TagSpecifications) == 0 {
+				t.Fatal("expected TagSpecifications on replacement launch")
+			}
+			tags := params.TagSpecifications[0].Tags
+			if tagValue(tags, "ConfigVersion") != "v2" || tagValue(tags, "NatSlot") != "b" {
+				t.Errorf("expected ConfigVersion=v2 and NatSlot=b tags, got %#v", tags)
+			}
+			it := string(params.InstanceType)
+			tried = append(tried, it)
+			if it == "c8gn.xlarge" {
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+			}
+			return &ec2.RunInstancesOutput{
+				Instances: []ec2types.Instance{{InstanceId: aws.String("i-nat-b-fallback")}},
+			}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.ConfigVersion = "v2"
+		h.RouteTableByAZ = map[string]string{testAZ: "rtb-priv-a"}
+		h.InstanceTypes = []string{"c8gn.xlarge", "c7g.medium"}
+
+		if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "running"}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(tried, []string{"c8gn.xlarge", "c7g.medium"}) {
+			t.Fatalf("expected fallback sequence [c8gn.xlarge c7g.medium], got %v", tried)
+		}
+		if mock.callCount("TerminateInstances") != 0 {
+			t.Errorf("expected old NAT to remain running during blue/green fallback, got %d terminations", mock.callCount("TerminateInstances"))
+		}
+	})
+
+	t.Run("removing running NAT fallback type triggers blue/green replacement instead of immediate termination", func(t *testing.T) {
+		mock := &mockEC2{}
+		workInst := makeTestInstance("i-work1", "running", testVPC, testAZ, workTags, nil)
+		oldNAT := makeTestInstance("i-nat-old", "running", testVPC, testAZ, []ec2types.Tag{
+			{Key: aws.String("nat-zero:managed"), Value: aws.String("true")},
+			{Key: aws.String("ConfigVersion"), Value: aws.String("v1")},
+			{Key: aws.String("NatSlot"), Value: aws.String("a")},
+		}, makeDualENIs("eni-pub-a", "eni-priv-a", "1.1.1.1"))
+		oldNAT.InstanceType = ec2types.InstanceType("t4g.small")
+
+		mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+			if len(params.InstanceIds) > 0 {
+				return describeResponse(workInst), nil
+			}
+			for _, f := range params.Filters {
+				if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+					return describeResponse(oldNAT), nil
+				}
+			}
+			return describeResponse(workInst), nil
+		}
+		mock.DescribeLaunchTemplatesFn = func(ctx context.Context, params *ec2.DescribeLaunchTemplatesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeLaunchTemplatesOutput, error) {
+			return &ec2.DescribeLaunchTemplatesOutput{LaunchTemplates: dualSlotLaunchTemplates(testAZ)}, nil
+		}
+		var launchedType, launchedLT string
+		mock.RunInstancesFn = func(ctx context.Context, params *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+			launchedLT = aws.ToString(params.LaunchTemplate.LaunchTemplateId)
+			launchedType = string(params.InstanceType)
+			return &ec2.RunInstancesOutput{
+				Instances: []ec2types.Instance{{InstanceId: aws.String("i-nat-new")}},
+			}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.ConfigVersion = "v1"
+		h.RouteTableByAZ = map[string]string{testAZ: "rtb-priv-a"}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
+
+		if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "running"}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if launchedLT != "lt-slot-b" || launchedType != "c8gn.medium" {
+			t.Fatalf("expected blue/green replacement on lt-slot-b with c8gn.medium, got lt=%q type=%q", launchedLT, launchedType)
+		}
+		if mock.callCount("TerminateInstances") != 0 {
+			t.Errorf("expected old NAT kept alive while blue/green replacement boots, got %d terminations", mock.callCount("TerminateInstances"))
+		}
+	})
+
+	t.Run("stopped replacement NAT uses startNAT fallback", func(t *testing.T) {
+		mock := &mockEC2{}
+		workInst := makeTestInstance("i-work1", "running", testVPC, testAZ, workTags, nil)
+		oldNAT := makeTestInstance("i-nat-old", "running", testVPC, testAZ, []ec2types.Tag{
+			{Key: aws.String("nat-zero:managed"), Value: aws.String("true")},
+			{Key: aws.String("ConfigVersion"), Value: aws.String("v1")},
+			{Key: aws.String("NatSlot"), Value: aws.String("a")},
+		}, makeDualENIs("eni-pub-a", "eni-priv-a", "1.1.1.1"))
+		newNAT := makeTestInstance("i-nat-new", "stopped", testVPC, testAZ, []ec2types.Tag{
+			{Key: aws.String("nat-zero:managed"), Value: aws.String("true")},
+			{Key: aws.String("ConfigVersion"), Value: aws.String("v2")},
+			{Key: aws.String("NatSlot"), Value: aws.String("b")},
+		}, makeDualENIs("eni-pub-b", "eni-priv-b", ""))
+		newNAT.InstanceType = ec2types.InstanceType("c8gn.medium")
+
+		mock.DescribeInstancesFn = func(ctx context.Context, params *ec2.DescribeInstancesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+			if len(params.InstanceIds) > 0 {
+				return describeResponse(workInst), nil
+			}
+			for _, f := range params.Filters {
+				if aws.ToString(f.Name) == "tag:nat-zero:managed" {
+					return describeResponse(oldNAT, newNAT), nil
+				}
+			}
+			return describeResponse(workInst), nil
+		}
+
+		currentType := "c8gn.medium"
+		mock.ModifyInstanceAttributeFn = func(ctx context.Context, params *ec2.ModifyInstanceAttributeInput, optFns ...func(*ec2.Options)) (*ec2.ModifyInstanceAttributeOutput, error) {
+			currentType = aws.ToString(params.InstanceType.Value)
+			return &ec2.ModifyInstanceAttributeOutput{}, nil
+		}
+		mock.StartInstancesFn = func(ctx context.Context, params *ec2.StartInstancesInput, optFns ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+			if currentType == "c8gn.medium" {
+				return nil, &apiError{code: "InsufficientInstanceCapacity", message: "no capacity"}
+			}
+			return &ec2.StartInstancesOutput{}, nil
+		}
+
+		h := newTestHandler(mock)
+		h.ConfigVersion = "v2"
+		h.RouteTableByAZ = map[string]string{testAZ: "rtb-priv-a"}
+		h.InstanceTypes = []string{"c8gn.medium", "c7g.medium"}
+
+		if err := h.HandleRequest(context.Background(), Event{InstanceID: "i-work1", State: "running"}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if currentType != "c7g.medium" {
+			t.Fatalf("expected stopped replacement NAT resized to c7g.medium, got %q", currentType)
+		}
+		if mock.callCount("ModifyInstanceAttribute") != 1 || mock.callCount("StartInstances") != 2 {
+			t.Fatalf("expected 1 ModifyInstanceAttribute and 2 StartInstances calls, got mod=%d start=%d",
+				mock.callCount("ModifyInstanceAttribute"), mock.callCount("StartInstances"))
+		}
+	})
+}

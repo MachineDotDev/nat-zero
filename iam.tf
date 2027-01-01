@@ -53,8 +53,15 @@ resource "aws_iam_role_policy" "lambda_iam_policy" {
           # EC2 resolves launch template versions during RunInstances authorization.
           "ec2:DescribeLaunchTemplateVersions",
           "ec2:DescribeAddresses",
+          "ec2:DescribeRouteTables",
         ]
         Resource = "*"
+      },
+      {
+        Sid      = "EC2ReplaceRoute"
+        Effect   = "Allow"
+        Action   = ["ec2:ReplaceRoute"]
+        Resource = [for id in slice(var.private_route_table_ids, 0, length(var.availability_zones)) : "arn:*:ec2:*:*:route-table/${id}"]
       },
       {
         Sid      = "EC2RunInstances"

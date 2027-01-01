@@ -100,6 +100,7 @@ resource "aws_lambda_function" "nat_zero" {
       IGNORE_TAG_KEY        = var.ignore_tag_key
       IGNORE_TAG_VALUE      = var.ignore_tag_value
       ALWAYS_ON_AZS         = join(",", var.always_on_azs)
+      ROUTE_TABLE_BY_AZ     = jsonencode(zipmap(var.availability_zones, slice(var.private_route_table_ids, 0, length(var.availability_zones))))
       DEFAULT_INSTANCE_TYPE = local.default_instance_type
       INSTANCE_TYPES        = join(",", local.trimmed_instance_types)
       INSTANCE_TYPE_BY_AZ   = jsonencode(var.instance_type_by_az)
@@ -124,7 +125,13 @@ resource "aws_lambda_function" "nat_zero" {
     }
   }
 
-  depends_on = [time_sleep.lambda_ready, terraform_data.download_lambda, null_resource.build_lambda]
+  depends_on = [
+    time_sleep.lambda_ready,
+    terraform_data.download_lambda,
+    null_resource.build_lambda,
+    aws_launch_template.nat_launch_template,
+    aws_launch_template.nat_launch_template_b,
+  ]
 }
 
 resource "aws_lambda_function_event_invoke_config" "nat_zero_invoke_config" {
