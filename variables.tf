@@ -134,7 +134,7 @@ variable "ami_owner_account" {
 
 variable "ami_name_pattern" {
   type        = string
-  default     = "nat-zero-al2023-minimal-arm64-20261230-063541"
+  default     = "nat-zero-al2023-minimal-arm64-20270101-100028"
   description = "AMI name pattern used when resolving the default nat-zero AMI. Override this to use your own shared AMI."
 }
 
