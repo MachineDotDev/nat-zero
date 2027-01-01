@@ -138,14 +138,16 @@ resource "aws_lambda_invocation" "always_on_sweep" {
   ]
 }
 
-# Reconcile active NAT routes whenever private_route_table_ids changes: replacing
-# a route table recreates aws_route.nat_route pointing at slot a, so a sweep
-# re-points 0.0.0.0/0 at the active slot (e.g. slot b) immediately after apply.
+# Reconcile active NAT routes and roll outdated NATs whenever the route table
+# mapping or NAT configuration changes: replacing a route table recreates
+# aws_route.nat_route pointing at slot a, and updating instance_type/ami_id
+# bumps CONFIG_VERSION without emitting an EC2 state event.
 resource "aws_lambda_invocation" "route_reconcile" {
   function_name = aws_lambda_function.nat_zero.function_name
   input = jsonencode({
     action          = "sweep"
     route_table_ids = slice(var.private_route_table_ids, 0, length(var.availability_zones))
+    config_version  = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
   })
 
   depends_on = [

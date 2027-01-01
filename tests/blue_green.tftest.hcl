@@ -157,9 +157,13 @@ run "extra_route_table_ids_sliced_to_az_count" {
   assert {
     condition = (
       aws_lambda_invocation.route_reconcile.input ==
-      jsonencode({ action = "sweep", route_table_ids = ["rtb-a", "rtb-b"] })
+      jsonencode({
+        action          = "sweep"
+        config_version  = aws_lambda_function.nat_zero.environment[0].variables["CONFIG_VERSION"]
+        route_table_ids = ["rtb-a", "rtb-b"]
+      })
     )
-    error_message = "route_reconcile must sweep whenever sliced private_route_table_ids changes"
+    error_message = "route_reconcile must sweep whenever sliced private_route_table_ids or CONFIG_VERSION changes"
   }
 }
 
