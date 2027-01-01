@@ -835,6 +835,9 @@ func (h *Handler) waitForNATReady(ctx context.Context, nat *Instance, eipAttache
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("context cancelled waiting for NAT %s readiness: %w", nat.InstanceID, err)
 		}
+		if err := checkCutoverDeadline(ctx, deadlineBuffer, nat.InstanceID, "finish console readiness check"); err != nil {
+			return err
+		}
 
 		status, matchedLine, summary, nextUseLatest, err := h.checkNATConsoleReadiness(ctx, nat, useLatest)
 		useLatest = nextUseLatest
@@ -852,6 +855,9 @@ func (h *Handler) waitForNATReady(ctx context.Context, nat *Instance, eipAttache
 			switch status {
 			case consoleReadinessReady:
 				log.Printf("Replacement NAT %s reported SNAT ready on console: %s", nat.InstanceID, matchedLine)
+				if err := checkCutoverDeadline(ctx, deadlineBuffer, nat.InstanceID, "start cutover"); err != nil {
+					return err
+				}
 				return h.waitForEIPSettle(ctx, nat, eipAttachedAt, deadlineBuffer)
 			case consoleReadinessFailed:
 				return fmt.Errorf("replacement NAT %s reported SNAT failure on console: %s", nat.InstanceID, matchedLine)
@@ -880,13 +886,11 @@ func (h *Handler) waitForNATReady(ctx context.Context, nat *Instance, eipAttache
 		}
 
 		if deadline, ok := ctx.Deadline(); ok {
-			maxWait := time.Until(deadline) - deadlineBuffer
-			if maxWait <= 0 {
-				return fmt.Errorf("insufficient Lambda time remaining (%s) to finish console readiness check for %s",
-					time.Until(deadline).Round(time.Millisecond), nat.InstanceID)
-			}
+			rem := time.Until(deadline)
+			maxWait := rem - deadlineBuffer
 			if maxWait < sleepFor {
-				sleepFor = maxWait
+				return fmt.Errorf("insufficient Lambda time remaining (%s) to finish console readiness check for %s",
+					rem.Round(time.Millisecond), nat.InstanceID)
 			}
 		}
 
@@ -904,6 +908,16 @@ func (h *Handler) waitForNATReady(ctx context.Context, nat *Instance, eipAttache
 			return fmt.Errorf("context cancelled waiting for NAT %s readiness: %w", nat.InstanceID, ctx.Err())
 		}
 	}
+}
+
+func checkCutoverDeadline(ctx context.Context, deadlineBuffer time.Duration, instanceID, action string) error {
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem <= deadlineBuffer {
+			return fmt.Errorf("insufficient Lambda time remaining (%s) to %s for %s",
+				rem.Round(time.Millisecond), action, instanceID)
+		}
+	}
+	return nil
 }
 
 func (h *Handler) waitForEIPSettle(ctx context.Context, nat *Instance, eipAttachedAt time.Time, deadlineBuffer time.Duration) error {

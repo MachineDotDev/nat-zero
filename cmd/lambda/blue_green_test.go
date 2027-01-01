@@ -1152,6 +1152,29 @@ func TestWaitForNATReady(t *testing.T) {
 		}
 	})
 
+	t.Run("defers cutover when slow GetConsoleOutput returns ready inside deadline buffer", func(t *testing.T) {
+		mock := &mockEC2{}
+		mock.GetConsoleOutputFn = func(ctx context.Context, params *ec2.GetConsoleOutputInput, optFns ...func(*ec2.Options)) (*ec2.GetConsoleOutputOutput, error) {
+			time.Sleep(60 * time.Millisecond)
+			return consoleOutput("NAT_ZERO_SNAT_READY boot_id=b1 public=ens5 private=ens6\n", nil), nil
+		}
+
+		h := newTestHandler(mock)
+		h.CutoverReadinessTimeout = 60 * time.Second
+		h.CutoverPollInterval = 5 * time.Millisecond
+		inst := &Instance{InstanceID: "i-slow-api", LaunchTime: time.Now()}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second+30*time.Millisecond)
+		defer cancel()
+		err := h.waitForNATReady(ctx, inst, time.Time{})
+		if err == nil || !strings.Contains(err.Error(), "insufficient Lambda time") {
+			t.Fatalf("expected insufficient Lambda time error after slow console read, got %v", err)
+		}
+		if mock.callCount("GetConsoleOutput") != 1 {
+			t.Errorf("expected 1 GetConsoleOutput call before deferring cutover, got %d", mock.callCount("GetConsoleOutput"))
+		}
+	})
+
 	t.Run("waits for EIP settle remainder when freshly attached and console already ready", func(t *testing.T) {
 		mock := &mockEC2{}
 		mock.GetConsoleOutputFn = func(ctx context.Context, params *ec2.GetConsoleOutputInput, optFns ...func(*ec2.Options)) (*ec2.GetConsoleOutputOutput, error) {
