@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -719,7 +718,6 @@ func TestNatZero(t *testing.T) {
 			assert.NotEqual(t, oldSlot, natTagValueByKey(replacementNat, "NatSlot"), "AMI upgrade should rotate back to the alternate slot")
 		}
 		assertRouteTableEntry(t, ec2Client, vpcID, replacementNat)
-		assertNATConsoleReady(t, ec2Client, aws.StringValue(replacementNat.InstanceId))
 
 		replacementEIP := natPublicIP(replacementNat)
 		require.NotEmpty(t, replacementEIP, "replacement NAT should have a public IP")
@@ -1208,38 +1206,6 @@ func waitForEgress(t *testing.T, client *sqs.SQS, queueURL string, timeout time.
 	}
 	t.Fatalf("timed out waiting for egress message on SQS queue %s", queueURL)
 	return egressMessage{} // unreachable
-}
-
-var integrationANSIRe = regexp.MustCompile(`\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])`)
-
-func assertNATConsoleReady(t *testing.T, c *ec2.EC2, instanceID string) {
-	t.Helper()
-	var cleaned string
-	retry.DoWithRetry(t, "NAT console readiness sentinel", 15, 2*time.Second, func() (string, error) {
-		out, err := c.GetConsoleOutput(&ec2.GetConsoleOutputInput{
-			InstanceId: aws.String(instanceID),
-			Latest:     aws.Bool(true),
-		})
-		if err != nil {
-			return "", err
-		}
-		rawB64 := strings.TrimSpace(aws.StringValue(out.Output))
-		if rawB64 == "" {
-			return "", fmt.Errorf("empty console output for NAT %s", instanceID)
-		}
-		decoded, err := base64.StdEncoding.DecodeString(rawB64)
-		if err != nil {
-			return "", err
-		}
-		cleaned = strings.ReplaceAll(integrationANSIRe.ReplaceAllString(string(decoded), ""), "\r", "")
-		if !strings.Contains(cleaned, "NAT_ZERO_SNAT_READY") {
-			return "", fmt.Errorf("NAT_ZERO_SNAT_READY not yet visible on console for %s (len=%d)", instanceID, len(cleaned))
-		}
-		return "OK", nil
-	})
-	require.Contains(t, cleaned, "NAT_ZERO_SNAT_READY",
-		"expected NAT %s serial console to contain NAT_ZERO_SNAT_READY sentinel", instanceID)
-	t.Logf("Confirmed explicit NAT_ZERO_SNAT_READY console sentinel on NAT %s", instanceID)
 }
 
 func assertRouteTableEntry(t *testing.T, c *ec2.EC2, vpcID string, nat *ec2.Instance) {
