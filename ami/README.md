@@ -14,6 +14,7 @@ This directory contains the Packer build for the nat-zero AMI.
 - No `aws` CLI calls in bootstrap/runtime NAT scripts
 - No runtime ENI attach/detach or EIP association logic
 - Small, readable bootstrap and NAT config scripts
+- Deterministic serial console readiness signaling: `snat.service` writes stdout/stderr to `journal+console`, and `snat.sh` verifies `ip_forward=1` plus active `iptables` `MASQUERADE`/`FORWARD` rules before emitting `NAT_ZERO_SNAT_READY` (or `NAT_ZERO_SNAT_FAILED` on non-zero exit) so the Lambda can verify readiness via `ec2:GetConsoleOutput` without network probes or instance IAM permissions
 - `fck-nat`-style bootstrap discovery is intentionally avoided because nat-zero relies on launch-template-owned ENIs and attaches the EIP later in the reconciliation loop
 - Unencrypted AMI backing snapshot so the image can be made public; the module can still encrypt runtime NAT instance volumes
 - Build-time OS patching via `dnf upgrade --refresh` before the AMI is created
