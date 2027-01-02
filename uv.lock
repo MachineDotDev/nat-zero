@@ -326,7 +326,7 @@ docs = [
 [package.metadata.requires-dev]
 docs = [
     { name = "mkdocs", specifier = ">=1.6.1" },
-    { name = "mkdocs-material", specifier = ">=9.8.2" },
+    { name = "mkdocs-material", specifier = ">=9.8.3" },
 ]
 
 [[package]]
