@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/lambda"
+	"github.com/aws/aws-sdk-go/service/servicequotas"
 	"github.com/aws/aws-sdk-go/service/sqs"
 	"github.com/gruntwork-io/terratest/modules/retry"
 	"github.com/gruntwork-io/terratest/modules/terraform"
@@ -674,6 +676,62 @@ func TestNatZero(t *testing.T) {
 		return
 	}
 
+	// ── Phase 4b2: Removing active fallback type triggers async sweep ───
+	// Removes the running NAT's active fallback instance type from
+	// instance_types while keeping the preferred first entry (t3.nano)
+	// unchanged so CONFIG_VERSION stays identical. Proves the async
+	// route_reconcile sweep fired by terraform apply detects the removed
+	// fallback type and performs a blue/green cutover without a workload event.
+
+	if !runPhase("NATFallbackPolicyRemoval", func(t *testing.T) {
+		require.NotEmpty(t, activeWorkloadID, "fallback policy removal phase requires an active workload")
+
+		currentNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "current fallback NAT running with EIP before policy removal")
+		oldNatID := aws.StringValue(currentNat.InstanceId)
+		oldSlot := natTagValueByKey(currentNat, "NatSlot")
+		oldConfigVersion := natTagValueByKey(currentNat, "ConfigVersion")
+		require.NotEmpty(t, oldNatID, "current NAT should have an instance id")
+		require.NotEmpty(t, oldConfigVersion, "current NAT should have a ConfigVersion tag")
+
+		nextFallbackType := "c7g.medium"
+		if expectedInstanceType == "c7g.medium" {
+			nextFallbackType = "c8gn.medium"
+		}
+		t.Logf("Updating instance_types=[t3.nano, %s] to remove active fallback %s while keeping ConfigVersion=%s unchanged (old NAT %s slot=%s)",
+			nextFallbackType, expectedInstanceType, oldConfigVersion, oldNatID, oldSlot)
+
+		applyStart := time.Now()
+		opts.Vars["nat_instance_types"] = []string{"t3.nano", nextFallbackType}
+		terraform.Apply(t, opts)
+		record("Terraform apply (remove active fallback type)", time.Since(applyStart))
+
+		// Do not invoke Lambda manually: verify the async route_reconcile sweep
+		// triggered by terraform apply initiates and completes blue/green cutover.
+		cutoverStart := time.Now()
+		waitForInstanceTerminated(t, ec2Client, oldNatID)
+		replacementNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "policy-removal replacement NAT running with EIP")
+		record("Fallback policy removal blue/green cutover", time.Since(cutoverStart))
+
+		newNatID := aws.StringValue(replacementNat.InstanceId)
+		newNatEIP := natPublicIP(replacementNat)
+		newSlot := natTagValueByKey(replacementNat, "NatSlot")
+		require.NotEqual(t, oldNatID, newNatID, "removing active fallback type should launch a replacement NAT")
+		require.Equal(t, nextFallbackType, aws.StringValue(replacementNat.InstanceType),
+			"replacement NAT should use the newly allowed fallback type %s", nextFallbackType)
+		require.Equal(t, oldConfigVersion, natTagValueByKey(replacementNat, "ConfigVersion"),
+			"ConfigVersion must stay identical when only fallback entries change")
+		require.NotEmpty(t, newNatEIP, "replacement NAT should have a public IP")
+		if oldSlot != "" {
+			assert.NotEqual(t, oldSlot, newSlot, "policy-removal replacement should switch to alternate NatSlot")
+		}
+		assertRouteTableEntry(t, ec2Client, vpcID, replacementNat)
+		assertLambdaLoggedConsoleReady(t, cwClient, logGroup, newNatID, false)
+
+		expectedInstanceType = nextFallbackType
+	}) {
+		return
+	}
+
 	// ── Phase 4c: Unhealthy replacement blocked by console health check ─
 	// Attempts a blue/green upgrade to a stock AL2023 AMI (which boots Linux
 	// and reaches EC2 state "running" but has no snat.service and never emits
@@ -899,7 +957,137 @@ func TestNatZero(t *testing.T) {
 		return
 	}
 
-	// ── Phase 5: Cleanup action ─────────────────────────────────────────
+	// ── Phase 5b: StartInstances fallback via ModifyInstanceAttribute ───
+	// Scales down to a stopped NAT, modifies its metadata to an unstartable
+	// ARM64 instance type (AZ-unsupported or quota-exceeding), includes that
+	// type in instance_types ahead of a compatible recovery type while keeping
+	// t3.nano first (preserving ConfigVersion), and launches a workload.
+	// Proves live on AWS that:
+	//  1. StartInstances fails on the blocker type,
+	//  2. startNAT attempts and skips incompatible t3.nano on ModifyInstanceAttribute,
+	//  3. Lambda's ec2:ResourceTag-scoped ec2:ModifyInstanceAttribute resizes
+	//     the exact same NAT instance in place to recoveryType and starts it,
+	//  4. workloads regain internet egress via the resized NAT.
+
+	if !runPhase("NATStartFallback", func(t *testing.T) {
+		scaleDownStart := time.Now()
+		terminateAllTestWorkloads(t, ec2Client, vpcID, runID)
+		activeWorkloadID = ""
+
+		var stoppedNat *ec2.Instance
+		retry.DoWithRetry(t, "NAT stopped for start fallback", 100, 2*time.Second, func() (string, error) {
+			nats := findNATInstancesInState(t, ec2Client, vpcID,
+				[]string{"pending", "running", "stopping", "stopped"})
+			if len(nats) == 0 {
+				return "", fmt.Errorf("no NAT instances found")
+			}
+			for _, n := range nats {
+				if state := aws.StringValue(n.State.Name); state != "stopped" {
+					return "", fmt.Errorf("NAT %s still %s", aws.StringValue(n.InstanceId), state)
+				}
+			}
+			stoppedNat = nats[0]
+			return "OK", nil
+		})
+		retry.DoWithRetry(t, "EIPs released for start fallback", 20, 5*time.Second, func() (string, error) {
+			out, err := ec2Client.DescribeAddresses(&ec2.DescribeAddressesInput{
+				Filters: []*ec2.Filter{
+					{Name: aws.String(fmt.Sprintf("tag:%s", natTagKey)),
+						Values: []*string{aws.String(natTagValue)}},
+				},
+			})
+			if err != nil {
+				return "", err
+			}
+			if len(out.Addresses) > 0 {
+				return "", fmt.Errorf("still %d NAT EIPs", len(out.Addresses))
+			}
+			return "OK", nil
+		})
+		record("Scale down NAT before start fallback", time.Since(scaleDownStart))
+
+		stoppedNatID := aws.StringValue(stoppedNat.InstanceId)
+		stoppedNatAZ := aws.StringValue(stoppedNat.Placement.AvailabilityZone)
+		stoppedNatOrigType := aws.StringValue(stoppedNat.InstanceType)
+		require.NotEmpty(t, stoppedNatID)
+		require.NotEmpty(t, stoppedNatAZ)
+
+		// Discover verified unstartable ARM64 candidates first (read-only),
+		// then update Lambda's INSTANCE_TYPES to ["t3.nano", blockerType, stoppedNatOrigType]
+		// BEFORE calling ModifyInstanceAttribute. Keeping stoppedNatOrigType
+		// alongside blockerType guarantees that any in-flight EventBridge event
+		// (e.g. a previously terminated workload hitting shutting-down/terminated)
+		// sees the stopped NAT as current config both before and after the resize.
+		blockerCandidates := findUnstartableARM64Candidates(t, sess, ec2Client, stoppedNatAZ)
+		if len(blockerCandidates) == 0 {
+			t.Skipf("no safe unstartable ARM64 blocker type available in %s for live StartInstances fallback test", stoppedNatAZ)
+		}
+
+		recoveryType := stoppedNatOrigType
+		var blockerType string
+		applyStart := time.Now()
+		for _, cand := range blockerCandidates {
+			opts.Vars["nat_instance_types"] = []string{"t3.nano", cand.name, recoveryType}
+			terraform.Apply(t, opts)
+			if tryModifyStoppedNATType(t, ec2Client, stoppedNatID, cand) {
+				blockerType = cand.name
+				break
+			}
+		}
+		record("Terraform apply + modify stopped NAT (start fallback)", time.Since(applyStart))
+		if blockerType == "" {
+			t.Skipf("no verified unstartable ARM64 blocker type accepted by ModifyInstanceAttribute on %s", stoppedNatID)
+		}
+		t.Logf("Testing StartInstances fallback on stopped NAT %s (%s): %s -> %s (with t3.nano first to preserve ConfigVersion)",
+			stoppedNatID, stoppedNatAZ, blockerType, recoveryType)
+
+		// Confirm a no-workload sweep leaves the stopped blocker NAT intact.
+		invokeLambda(t, lambdaClient, lambdaName, map[string]string{"action": "sweep"})
+		descOut, err := ec2Client.DescribeInstances(&ec2.DescribeInstancesInput{
+			InstanceIds: []*string{aws.String(stoppedNatID)},
+		})
+		require.NoError(t, err)
+		require.Len(t, descOut.Reservations, 1)
+		require.Len(t, descOut.Reservations[0].Instances, 1)
+		preStartInst := descOut.Reservations[0].Instances[0]
+		require.Equal(t, "stopped", aws.StringValue(preStartInst.State.Name),
+			"stopped NAT %s should stay stopped while idle", stoppedNatID)
+		require.Equal(t, blockerType, aws.StringValue(preStartInst.InstanceType),
+			"stopped NAT %s should still have blocker type %s before restart", stoppedNatID, blockerType)
+
+		wlStart := time.Now()
+		startFallbackWorkloadID := launchWorkload(t, ec2Client, privateSubnet, amiID, runID, profileName, queueURL)
+		record("Launch workload instance (start fallback)", time.Since(wlStart))
+		activeWorkloadID = startFallbackWorkloadID
+
+		restartStart := time.Now()
+		restartedNat := waitForRunningNATWithEIP(t, ec2Client, vpcID, "resized NAT running with EIP")
+		record("Wait for start-fallback NAT running with EIP", time.Since(restartStart))
+
+		require.Equal(t, stoppedNatID, aws.StringValue(restartedNat.InstanceId),
+			"startNAT fallback must resize and start the existing NAT in place, not replace it")
+		require.Equal(t, recoveryType, aws.StringValue(restartedNat.InstanceType),
+			"NAT %s should be resized in place from %s to %s", stoppedNatID, blockerType, recoveryType)
+		assertRouteTableEntry(t, ec2Client, vpcID, restartedNat)
+
+		// Verify CloudWatch logs prove the full StartInstances -> ModifyInstanceAttribute fallback chain ran.
+		failStartLine := waitForLambdaLog(t, cwClient, logGroup, fmt.Sprintf("Failed to start %s:", stoppedNatID))
+		t.Logf("Confirmed initial StartInstances failure log: %s", failStartLine)
+		skipT3Line := waitForLambdaLog(t, cwClient, logGroup, fmt.Sprintf("Failed to modify NAT %s instance type to t3.nano:", stoppedNatID))
+		t.Logf("Confirmed incompatible ModifyInstanceAttribute skip log: %s", skipT3Line)
+		startedLine := waitForLambdaLog(t, cwClient, logGroup, fmt.Sprintf("Started NAT %s in %s with fallback instance type %s", stoppedNatID, stoppedNatAZ, recoveryType))
+		t.Logf("Confirmed fallback StartInstances success log: %s", startedLine)
+
+		egressStart := time.Now()
+		msg := waitForEgress(t, sqsClient, queueURL, 4*time.Minute)
+		record("Wait for workload egress IP (start fallback)", time.Since(egressStart))
+		require.NotEmpty(t, msg.EgressIP, "workload should have internet connectivity via start-fallback NAT")
+		t.Logf("Confirmed workload egress %s via in-place resized NAT %s (%s)", msg.EgressIP, stoppedNatID, recoveryType)
+	}) {
+		return
+	}
+
+	// ── Phase 6: Cleanup action ─────────────────────────────────────────
 
 	runPhase("CleanupAction", func(t *testing.T) {
 		// Terminate all test workloads before cleanup to match production
@@ -908,37 +1096,7 @@ func TestNatZero(t *testing.T) {
 		// Without this, EventBridge delivers NAT terminated events to the
 		// reconciler which sees running workloads and creates new NATs.
 		termWlStart := time.Now()
-		wlOut, err := ec2Client.DescribeInstances(&ec2.DescribeInstancesInput{
-			Filters: []*ec2.Filter{
-				{Name: aws.String(fmt.Sprintf("tag:%s", testTagKey)), Values: []*string{aws.String(runID)}},
-				{Name: aws.String("instance-state-name"), Values: []*string{
-					aws.String("pending"), aws.String("running"),
-					aws.String("stopping"), aws.String("stopped"),
-				}},
-			},
-		})
-		require.NoError(t, err)
-		var wlIDs []*string
-		for _, r := range wlOut.Reservations {
-			for _, i := range r.Instances {
-				wlIDs = append(wlIDs, i.InstanceId)
-			}
-		}
-		if len(wlIDs) > 0 {
-			t.Logf("Terminating %d workload(s) before cleanup", len(wlIDs))
-			_, err := ec2Client.TerminateInstances(&ec2.TerminateInstancesInput{InstanceIds: wlIDs})
-			require.NoError(t, err)
-			// Wait until workloads leave pending/running so the reconciler
-			// won't see them as active. Don't wait for full termination
-			// (which takes 90+ seconds) — shutting-down is sufficient.
-			retry.DoWithRetry(t, "workloads not active", 30, 2*time.Second, func() (string, error) {
-				active := findWorkloadsInState(t, ec2Client, vpcID, runID, []string{"pending", "running"})
-				if len(active) > 0 {
-					return "", fmt.Errorf("still %d active workloads", len(active))
-				}
-				return "OK", nil
-			})
-		}
+		terminateAllTestWorkloads(t, ec2Client, vpcID, runID)
 		record("Terminate workloads before cleanup", time.Since(termWlStart))
 
 		t.Log("Invoking Lambda with cleanup action...")
@@ -1392,11 +1550,242 @@ func waitForEgress(t *testing.T, client *sqs.SQS, queueURL string, timeout time.
 	return egressMessage{} // unreachable
 }
 
-func assertLambdaLoggedConsoleReady(t *testing.T, cwClient *cloudwatchlogs.CloudWatchLogs, logGroup, instanceID string, requireExplicitSentinel bool) {
+func terminateAllTestWorkloads(t *testing.T, ec2Client *ec2.EC2, vpcID, runID string) {
 	t.Helper()
-	wantPrefix := fmt.Sprintf("Replacement NAT %s reported SNAT ready on console:", instanceID)
+	wlOut, err := ec2Client.DescribeInstances(&ec2.DescribeInstancesInput{
+		Filters: []*ec2.Filter{
+			{Name: aws.String(fmt.Sprintf("tag:%s", testTagKey)), Values: []*string{aws.String(runID)}},
+			{Name: aws.String("instance-state-name"), Values: []*string{
+				aws.String("pending"), aws.String("running"),
+				aws.String("stopping"), aws.String("stopped"),
+			}},
+		},
+	})
+	require.NoError(t, err)
+	var wlIDs []*string
+	for _, r := range wlOut.Reservations {
+		for _, i := range r.Instances {
+			wlIDs = append(wlIDs, i.InstanceId)
+		}
+	}
+	if len(wlIDs) == 0 {
+		return
+	}
+	t.Logf("Terminating %d workload(s)", len(wlIDs))
+	_, err = ec2Client.TerminateInstances(&ec2.TerminateInstancesInput{InstanceIds: wlIDs})
+	require.NoError(t, err)
+	// Wait until workloads leave pending/running so the reconciler
+	// won't see them as active. Don't wait for full termination
+	// (which takes 90+ seconds) — shutting-down is sufficient.
+	retry.DoWithRetry(t, "workloads not active", 30, 2*time.Second, func() (string, error) {
+		active := findWorkloadsInState(t, ec2Client, vpcID, runID, []string{"pending", "running"})
+		if len(active) > 0 {
+			return "", fmt.Errorf("still %d active workloads", len(active))
+		}
+		return "OK", nil
+	})
+}
+
+type arm64Candidate struct {
+	name  string
+	vcpus int64
+}
+
+func listOfferedInstanceTypes(t *testing.T, c *ec2.EC2, locationType, location string) map[string]bool {
+	t.Helper()
+	input := &ec2.DescribeInstanceTypeOfferingsInput{
+		LocationType: aws.String(locationType),
+	}
+	if location != "" {
+		input.Filters = []*ec2.Filter{
+			{Name: aws.String("location"), Values: []*string{aws.String(location)}},
+		}
+	}
+	offered := map[string]bool{}
+	err := c.DescribeInstanceTypeOfferingsPages(input, func(page *ec2.DescribeInstanceTypeOfferingsOutput, _ bool) bool {
+		for _, o := range page.InstanceTypeOfferings {
+			if name := aws.StringValue(o.InstanceType); name != "" {
+				offered[name] = true
+			}
+		}
+		return true
+	})
+	require.NoError(t, err, "DescribeInstanceTypeOfferings failed (%s=%s)", locationType, location)
+	return offered
+}
+
+func listCompatibleARM64NATTypes(t *testing.T, c *ec2.EC2) []arm64Candidate {
+	t.Helper()
+	var res []arm64Candidate
+	err := c.DescribeInstanceTypesPages(&ec2.DescribeInstanceTypesInput{
+		Filters: []*ec2.Filter{
+			{Name: aws.String("processor-info.supported-architecture"), Values: []*string{aws.String("arm64")}},
+			{Name: aws.String("bare-metal"), Values: []*string{aws.String("false")}},
+		},
+	}, func(page *ec2.DescribeInstanceTypesOutput, _ bool) bool {
+		for _, info := range page.InstanceTypes {
+			if !isCompatibleARM64NATResizeTarget(info) {
+				continue
+			}
+			res = append(res, arm64Candidate{
+				name:  aws.StringValue(info.InstanceType),
+				vcpus: aws.Int64Value(info.VCpuInfo.DefaultVCpus),
+			})
+		}
+		return true
+	})
+	require.NoError(t, err, "DescribeInstanceTypes failed")
+	sort.Slice(res, func(i, j int) bool {
+		if res[i].vcpus != res[j].vcpus {
+			return res[i].vcpus < res[j].vcpus
+		}
+		return res[i].name < res[j].name
+	})
+	return res
+}
+
+func isCompatibleARM64NATResizeTarget(info *ec2.InstanceTypeInfo) bool {
+	if info == nil || aws.BoolValue(info.BareMetal) || info.VCpuInfo == nil || aws.Int64Value(info.VCpuInfo.DefaultVCpus) <= 0 {
+		return false
+	}
+	if info.NetworkInfo == nil || aws.Int64Value(info.NetworkInfo.MaximumNetworkInterfaces) < 2 {
+		return false
+	}
+	ena := aws.StringValue(info.NetworkInfo.EnaSupport)
+	if ena != "required" && ena != "supported" {
+		return false
+	}
+	if info.EbsInfo == nil || aws.StringValue(info.EbsInfo.NvmeSupport) != "required" {
+		return false
+	}
+	hasHVM := false
+	for _, vt := range info.SupportedVirtualizationTypes {
+		if aws.StringValue(vt) == "hvm" {
+			hasHVM = true
+			break
+		}
+	}
+	hasEBS := false
+	for _, rt := range info.SupportedRootDeviceTypes {
+		if aws.StringValue(rt) == "ebs" {
+			hasEBS = true
+			break
+		}
+	}
+	return hasHVM && hasEBS
+}
+
+type blockerCandidate struct {
+	name   string
+	reason string
+}
+
+// findUnstartableARM64Candidates returns verified ARM64 Nitro VM instance types
+// that EC2 will reject on StartInstances:
+//  1. Primary: ARM64 Nitro VM types offered in the region but NOT in az
+//     (StartInstances fails with Unsupported; zero cost/quota risk).
+//  2. Backup: ARM64 Nitro VM types in az whose vCPUs strictly exceed the
+//     account's live Service Quotas limit (StartInstances fails with
+//     VcpuLimitExceeded), only included when verified via servicequotas.
+func findUnstartableARM64Candidates(t *testing.T, sess *session.Session, ec2Client *ec2.EC2, az string) []blockerCandidate {
+	t.Helper()
+
+	regionOffered := listOfferedInstanceTypes(t, ec2Client, "region", "")
+	azOffered := listOfferedInstanceTypes(t, ec2Client, "availability-zone", az)
+	arm64Types := listCompatibleARM64NATTypes(t, ec2Client)
+
+	var candidates []blockerCandidate
+
+	// Tier 1: ARM64 Nitro VM offered in the region, NOT offered in this AZ.
+	for _, cand := range arm64Types {
+		if !regionOffered[cand.name] || azOffered[cand.name] {
+			continue
+		}
+		candidates = append(candidates, blockerCandidate{
+			name:   cand.name,
+			reason: fmt.Sprintf("not offered in %s", az),
+		})
+		if len(candidates) >= 10 {
+			break
+		}
+	}
+
+	// Tier 2: Quota-verified ARM64 Nitro VM in this AZ whose vCPU count
+	// strictly exceeds the account's On-Demand Service Quota.
+	sqClient := servicequotas.New(sess)
+	quotaChecks := []struct {
+		code     string
+		label    string
+		prefixes []string
+	}{
+		{
+			code:     "L-DB2E81BA",
+			label:    "On-Demand G/VT vCPU quota",
+			prefixes: []string{"g5g."},
+		},
+		{
+			code:     "L-1216C47A",
+			label:    "On-Demand Standard vCPU quota",
+			prefixes: []string{"c8g.", "c8gn.", "m8g.", "r8g.", "c7g.", "c7gn.", "m7g.", "r7g."},
+		},
+	}
+	for _, qc := range quotaChecks {
+		out, err := sqClient.GetServiceQuota(&servicequotas.GetServiceQuotaInput{
+			ServiceCode: aws.String("ec2"),
+			QuotaCode:   aws.String(qc.code),
+		})
+		if err != nil || out.Quota == nil || out.Quota.Value == nil {
+			t.Logf("Skipping %s (%s) check: %v", qc.label, qc.code, err)
+			continue
+		}
+		limit := aws.Float64Value(out.Quota.Value)
+		for _, cand := range arm64Types {
+			if !azOffered[cand.name] || float64(cand.vcpus) <= limit {
+				continue
+			}
+			matchedPrefix := false
+			for _, p := range qc.prefixes {
+				if strings.HasPrefix(cand.name, p) {
+					matchedPrefix = true
+					break
+				}
+			}
+			if !matchedPrefix {
+				continue
+			}
+			candidates = append(candidates, blockerCandidate{
+				name:   cand.name,
+				reason: fmt.Sprintf("%d vCPUs > %s %.0f", cand.vcpus, qc.label, limit),
+			})
+			break
+		}
+	}
+
+	return candidates
+}
+
+func tryModifyStoppedNATType(t *testing.T, ec2Client *ec2.EC2, instanceID string, cand blockerCandidate) bool {
+	t.Helper()
+	_, err := ec2Client.ModifyInstanceAttribute(&ec2.ModifyInstanceAttributeInput{
+		InstanceId:   aws.String(instanceID),
+		InstanceType: &ec2.AttributeValue{Value: aws.String(cand.name)},
+	})
+	if err != nil {
+		t.Logf("Start-fallback blocker candidate %s (%s) rejected by ModifyInstanceAttribute: %v", cand.name, cand.reason, err)
+		var awsErr awserr.Error
+		if errors.As(err, &awsErr) && awsErr.Code() == "UnauthorizedOperation" {
+			require.NoError(t, err, "NatZeroIntTestRole lacks ec2:ModifyInstanceAttribute on %s", instanceID)
+		}
+		return false
+	}
+	t.Logf("Modified stopped NAT %s to verified unstartable ARM64 type %s (%s)", instanceID, cand.name, cand.reason)
+	return true
+}
+
+func waitForLambdaLog(t *testing.T, cwClient *cloudwatchlogs.CloudWatchLogs, logGroup, wantSubstring string) string {
+	t.Helper()
 	var matchedLine string
-	retry.DoWithRetry(t, "Lambda console readiness log", 15, 2*time.Second, func() (string, error) {
+	retry.DoWithRetry(t, fmt.Sprintf("Lambda log %q", wantSubstring), 15, 2*time.Second, func() (string, error) {
 		streams, err := cwClient.DescribeLogStreams(&cloudwatchlogs.DescribeLogStreamsInput{
 			LogGroupName: aws.String(logGroup),
 			OrderBy:      aws.String("LastEventTime"),
@@ -1418,14 +1807,21 @@ func assertLambdaLoggedConsoleReady(t *testing.T, cwClient *cloudwatchlogs.Cloud
 			}
 			for _, e := range events.Events {
 				msg := strings.TrimSpace(aws.StringValue(e.Message))
-				if strings.Contains(msg, wantPrefix) {
+				if strings.Contains(msg, wantSubstring) {
 					matchedLine = msg
 					return "OK", nil
 				}
 			}
 		}
-		return "", fmt.Errorf("Lambda log %q not yet found in %s", wantPrefix, logGroup)
+		return "", fmt.Errorf("Lambda log %q not yet found in %s", wantSubstring, logGroup)
 	})
+	return matchedLine
+}
+
+func assertLambdaLoggedConsoleReady(t *testing.T, cwClient *cloudwatchlogs.CloudWatchLogs, logGroup, instanceID string, requireExplicitSentinel bool) {
+	t.Helper()
+	wantPrefix := fmt.Sprintf("Replacement NAT %s reported SNAT ready on console:", instanceID)
+	matchedLine := waitForLambdaLog(t, cwClient, logGroup, wantPrefix)
 	if requireExplicitSentinel {
 		require.Contains(t, matchedLine, "NAT_ZERO_SNAT_READY",
 			"expected Lambda readiness log for %s to match explicit NAT_ZERO_SNAT_READY sentinel: %s", instanceID, matchedLine)

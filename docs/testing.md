@@ -53,6 +53,11 @@ The test uses [Terratest](https://terratest.gruntwork.io/) with a single `terraf
 1. Configure `instance_types` with an incompatible primary type (`t3.nano`) ahead of a compatible ARM64 fallback type
 2. Trigger blue/green reconciliation and verify `RunInstances` falls back cleanly to the compatible type and preserves egress
 
+### Phase 4b2: Fallback Policy Removal Sweep
+
+1. Remove the running NAT's active fallback type from `instance_types` while keeping `t3.nano` first (so `CONFIG_VERSION` stays identical)
+2. Verify the async `route_reconcile` sweep fired by `terraform apply` detects the removed fallback type and performs a blue/green cutover to the new fallback type without a workload event
+
 ### Phase 4c: Unhealthy Replacement Blocked (Console Health Check)
 
 1. Reapply the fixture with `nat_ami_id` pointing at a stock AL2023 AMI (no `snat.service` / no console readiness sentinel)
@@ -65,6 +70,12 @@ The test uses [Terratest](https://terratest.gruntwork.io/) with a single `terraf
 1. Reapply the fixture with `NAT_ZERO_TEST_UPDATED_NAT_AMI_ID`
 2. Trigger reconciliation while a workload is active
 3. Verify the replacement NAT emits the explicit `NAT_ZERO_SNAT_READY` serial console sentinel, rotates to the alternate `NatSlot` on the new AMI, and handles egress correctly
+
+### Phase 5b: Start Fallback (`ModifyInstanceAttribute` + `StartInstances`)
+
+1. Terminate test workloads and wait for the NAT to stop and release its EIP
+2. Modify the stopped NAT's metadata to a verified unstartable ARM64 Nitro type (an AZ-unsupported ARM64 type discovered via `DescribeInstanceTypeOfferings`, or a quota-verified vCPU-limit-exceeding type via `servicequotas`) and include it in `instance_types` ahead of a compatible recovery type while keeping `t3.nano` first
+3. Launch a workload and verify `startNAT` handles the `StartInstances` failure, skips incompatible `t3.nano`, resizes the same NAT instance in place via `ec2:ResourceTag`-scoped `ec2:ModifyInstanceAttribute`, restarts it, and restores egress
 
 ### Phase 6: Cleanup Action
 
