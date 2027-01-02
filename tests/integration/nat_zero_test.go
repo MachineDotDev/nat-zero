@@ -1012,25 +1012,34 @@ func TestNatZero(t *testing.T) {
 		require.NotEmpty(t, stoppedNatID)
 		require.NotEmpty(t, stoppedNatAZ)
 
-		// Modify the stopped NAT BEFORE terraform apply so the post-apply
-		// async sweep sees blockerType matching the updated instance_types and
-		// keeps the stopped NAT rather than terminating it as outdated.
-		blockerType := prepareUnstartableStoppedNAT(t, sess, ec2Client, stoppedNatID, stoppedNatAZ)
-		if blockerType == "" {
+		// Discover verified unstartable ARM64 candidates first (read-only),
+		// then update Lambda's INSTANCE_TYPES to ["t3.nano", blockerType, stoppedNatOrigType]
+		// BEFORE calling ModifyInstanceAttribute. Keeping stoppedNatOrigType
+		// alongside blockerType guarantees that any in-flight EventBridge event
+		// (e.g. a previously terminated workload hitting shutting-down/terminated)
+		// sees the stopped NAT as current config both before and after the resize.
+		blockerCandidates := findUnstartableARM64Candidates(t, sess, ec2Client, stoppedNatAZ)
+		if len(blockerCandidates) == 0 {
 			t.Skipf("no safe unstartable ARM64 blocker type available in %s for live StartInstances fallback test", stoppedNatAZ)
 		}
 
-		recoveryType := "c8gn.medium"
-		if stoppedNatOrigType == "c8gn.medium" {
-			recoveryType = "c7g.medium"
+		recoveryType := stoppedNatOrigType
+		var blockerType string
+		applyStart := time.Now()
+		for _, cand := range blockerCandidates {
+			opts.Vars["nat_instance_types"] = []string{"t3.nano", cand.name, recoveryType}
+			terraform.Apply(t, opts)
+			if tryModifyStoppedNATType(t, ec2Client, stoppedNatID, cand) {
+				blockerType = cand.name
+				break
+			}
+		}
+		record("Terraform apply + modify stopped NAT (start fallback)", time.Since(applyStart))
+		if blockerType == "" {
+			t.Skipf("no verified unstartable ARM64 blocker type accepted by ModifyInstanceAttribute on %s", stoppedNatID)
 		}
 		t.Logf("Testing StartInstances fallback on stopped NAT %s (%s): %s -> %s (with t3.nano first to preserve ConfigVersion)",
 			stoppedNatID, stoppedNatAZ, blockerType, recoveryType)
-
-		applyStart := time.Now()
-		opts.Vars["nat_instance_types"] = []string{"t3.nano", blockerType, recoveryType}
-		terraform.Apply(t, opts)
-		record("Terraform apply (start fallback policy)", time.Since(applyStart))
 
 		// Confirm a no-workload sweep leaves the stopped blocker NAT intact.
 		invokeLambda(t, lambdaClient, lambdaName, map[string]string{"action": "sweep"})
@@ -1666,51 +1675,37 @@ func isCompatibleARM64NATResizeTarget(info *ec2.InstanceTypeInfo) bool {
 	return hasHVM && hasEBS
 }
 
-// prepareUnstartableStoppedNAT resizes a stopped ARM64 NAT instance to a
-// verified unstartable ARM64 instance type that EC2 accepts via
-// ModifyInstanceAttribute (metadata-only) but rejects on StartInstances:
-//  1. Primary: an ARM64 Nitro VM type offered in the region but NOT in az
+type blockerCandidate struct {
+	name   string
+	reason string
+}
+
+// findUnstartableARM64Candidates returns verified ARM64 Nitro VM instance types
+// that EC2 will reject on StartInstances:
+//  1. Primary: ARM64 Nitro VM types offered in the region but NOT in az
 //     (StartInstances fails with Unsupported; zero cost/quota risk).
-//  2. Backup: an ARM64 Nitro VM type in az whose vCPUs strictly exceed the
+//  2. Backup: ARM64 Nitro VM types in az whose vCPUs strictly exceed the
 //     account's live Service Quotas limit (StartInstances fails with
-//     VcpuLimitExceeded), only used when verified via servicequotas.
-func prepareUnstartableStoppedNAT(t *testing.T, sess *session.Session, ec2Client *ec2.EC2, instanceID, az string) string {
+//     VcpuLimitExceeded), only included when verified via servicequotas.
+func findUnstartableARM64Candidates(t *testing.T, sess *session.Session, ec2Client *ec2.EC2, az string) []blockerCandidate {
 	t.Helper()
 
 	regionOffered := listOfferedInstanceTypes(t, ec2Client, "region", "")
 	azOffered := listOfferedInstanceTypes(t, ec2Client, "availability-zone", az)
 	arm64Types := listCompatibleARM64NATTypes(t, ec2Client)
 
-	tryModify := func(cand arm64Candidate, reason string) (bool, bool) {
-		_, err := ec2Client.ModifyInstanceAttribute(&ec2.ModifyInstanceAttributeInput{
-			InstanceId:   aws.String(instanceID),
-			InstanceType: &ec2.AttributeValue{Value: aws.String(cand.name)},
-		})
-		if err != nil {
-			t.Logf("Start-fallback blocker candidate %s (%s) rejected by ModifyInstanceAttribute: %v", cand.name, reason, err)
-			var awsErr awserr.Error
-			if errors.As(err, &awsErr) && awsErr.Code() == "UnauthorizedOperation" {
-				require.NoError(t, err, "NatZeroIntTestRole lacks ec2:ModifyInstanceAttribute on %s", instanceID)
-				return false, true
-			}
-			return false, false
-		}
-		t.Logf("Modified stopped NAT %s to verified unstartable ARM64 type %s (%s)", instanceID, cand.name, reason)
-		return true, false
-	}
+	var candidates []blockerCandidate
 
 	// Tier 1: ARM64 Nitro VM offered in the region, NOT offered in this AZ.
-	tried := 0
 	for _, cand := range arm64Types {
 		if !regionOffered[cand.name] || azOffered[cand.name] {
 			continue
 		}
-		tried++
-		ok, stop := tryModify(cand, fmt.Sprintf("not offered in %s", az))
-		if ok {
-			return cand.name
-		}
-		if stop || tried >= 20 {
+		candidates = append(candidates, blockerCandidate{
+			name:   cand.name,
+			reason: fmt.Sprintf("not offered in %s", az),
+		})
+		if len(candidates) >= 10 {
 			break
 		}
 	}
@@ -1758,17 +1753,33 @@ func prepareUnstartableStoppedNAT(t *testing.T, sess *session.Session, ec2Client
 			if !matchedPrefix {
 				continue
 			}
-			ok, stop := tryModify(cand, fmt.Sprintf("%d vCPUs > %s %.0f", cand.vcpus, qc.label, limit))
-			if ok {
-				return cand.name
-			}
-			if stop {
-				return ""
-			}
+			candidates = append(candidates, blockerCandidate{
+				name:   cand.name,
+				reason: fmt.Sprintf("%d vCPUs > %s %.0f", cand.vcpus, qc.label, limit),
+			})
+			break
 		}
 	}
 
-	return ""
+	return candidates
+}
+
+func tryModifyStoppedNATType(t *testing.T, ec2Client *ec2.EC2, instanceID string, cand blockerCandidate) bool {
+	t.Helper()
+	_, err := ec2Client.ModifyInstanceAttribute(&ec2.ModifyInstanceAttributeInput{
+		InstanceId:   aws.String(instanceID),
+		InstanceType: &ec2.AttributeValue{Value: aws.String(cand.name)},
+	})
+	if err != nil {
+		t.Logf("Start-fallback blocker candidate %s (%s) rejected by ModifyInstanceAttribute: %v", cand.name, cand.reason, err)
+		var awsErr awserr.Error
+		if errors.As(err, &awsErr) && awsErr.Code() == "UnauthorizedOperation" {
+			require.NoError(t, err, "NatZeroIntTestRole lacks ec2:ModifyInstanceAttribute on %s", instanceID)
+		}
+		return false
+	}
+	t.Logf("Modified stopped NAT %s to verified unstartable ARM64 type %s (%s)", instanceID, cand.name, cand.reason)
+	return true
 }
 
 func waitForLambdaLog(t *testing.T, cwClient *cloudwatchlogs.CloudWatchLogs, logGroup, wantSubstring string) string {
