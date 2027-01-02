@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.1](https://github.com/MachineDotDev/nat-zero/compare/v0.10.0...v0.10.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* bump the actions group across 1 directory with 4 updates ([#96](https://github.com/MachineDotDev/nat-zero/issues/96)) ([bc40b38](https://github.com/MachineDotDev/nat-zero/commit/bc40b382d26d9c554c394f1cdfa99df146587101))
+* bump the go-lambda group in /cmd/lambda with 2 updates ([#97](https://github.com/MachineDotDev/nat-zero/issues/97)) ([592fc99](https://github.com/MachineDotDev/nat-zero/commit/592fc999fdc8c48634d423afb74f963fd8af2437))
+* update mkdocs-material requirement from &gt;=9.8.2 to &gt;=9.8.3 in the docs group ([#95](https://github.com/MachineDotDev/nat-zero/issues/95)) ([0cca32c](https://github.com/MachineDotDev/nat-zero/commit/0cca32cd948367ecd0b7f9b329bdc9dff0a81646))
+
 ## [0.10.0](https://github.com/MachineDotDev/nat-zero/compare/v0.9.0...v0.10.0) (2027-01-01)
 
 
