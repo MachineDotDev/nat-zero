@@ -74,7 +74,7 @@ The test uses [Terratest](https://terratest.gruntwork.io/) with a single `terraf
 ### Phase 5b: Start Fallback (`ModifyInstanceAttribute` + `StartInstances`)
 
 1. Terminate test workloads and wait for the NAT to stop and release its EIP
-2. Modify the stopped NAT's metadata to an unstartable ARM64 Nitro type (e.g., `g5g.16xlarge` / `hpc7g.16xlarge` / `x8g.48xlarge` / `c8gn.48xlarge`) and include it in `instance_types` ahead of a compatible recovery type while keeping `t3.nano` first
+2. Modify the stopped NAT's metadata to a verified unstartable ARM64 Nitro type (an AZ-unsupported ARM64 type discovered via `DescribeInstanceTypeOfferings`, or a quota-verified vCPU-limit-exceeding type via `servicequotas`) and include it in `instance_types` ahead of a compatible recovery type while keeping `t3.nano` first
 3. Launch a workload and verify `startNAT` handles the `StartInstances` failure, skips incompatible `t3.nano`, resizes the same NAT instance in place via `ec2:ResourceTag`-scoped `ec2:ModifyInstanceAttribute`, restarts it, and restores egress
 
 ### Phase 6: Cleanup Action

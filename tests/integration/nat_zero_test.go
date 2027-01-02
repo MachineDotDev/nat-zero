@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/lambda"
+	"github.com/aws/aws-sdk-go/service/servicequotas"
 	"github.com/aws/aws-sdk-go/service/sqs"
 	"github.com/gruntwork-io/terratest/modules/retry"
 	"github.com/gruntwork-io/terratest/modules/terraform"
@@ -1013,7 +1015,10 @@ func TestNatZero(t *testing.T) {
 		// Modify the stopped NAT BEFORE terraform apply so the post-apply
 		// async sweep sees blockerType matching the updated instance_types and
 		// keeps the stopped NAT rather than terminating it as outdated.
-		blockerType := prepareUnstartableStoppedNAT(t, ec2Client, stoppedNatID)
+		blockerType := prepareUnstartableStoppedNAT(t, sess, ec2Client, stoppedNatID, stoppedNatAZ)
+		if blockerType == "" {
+			t.Skipf("no safe unstartable ARM64 blocker type available in %s for live StartInstances fallback test", stoppedNatAZ)
+		}
 
 		recoveryType := "c8gn.medium"
 		if stoppedNatOrigType == "c8gn.medium" {
@@ -1572,40 +1577,197 @@ func terminateAllTestWorkloads(t *testing.T, ec2Client *ec2.EC2, vpcID, runID st
 	})
 }
 
-// prepareUnstartableStoppedNAT resizes a stopped ARM64 NAT instance via
-// ModifyInstanceAttribute (metadata-only) to a compatible ARM64 Nitro type
-// whose vCPU quota or AZ availability causes StartInstances to fail with a
-// recognized fallback error (VcpuLimitExceeded / Unsupported). Uses a small
-// curated list directly so NatZeroIntTestRole needs no extra DescribeInstanceType*
-// or ServiceQuotas permissions.
-func prepareUnstartableStoppedNAT(t *testing.T, ec2Client *ec2.EC2, instanceID string) string {
+type arm64Candidate struct {
+	name  string
+	vcpus int64
+}
+
+func listOfferedInstanceTypes(t *testing.T, c *ec2.EC2, locationType, location string) map[string]bool {
 	t.Helper()
-
-	candidates := []string{
-		"g5g.16xlarge",   // ARM64 Nitro, 64 vCPUs in G/VT GPU quota (0 by default in non-GPU accounts)
-		"hpc7g.16xlarge", // ARM64 Nitro, 64 vCPUs in HPC quota (0 by default in non-HPC accounts)
-		"x8g.48xlarge",   // ARM64 Nitro, 192 vCPUs in X quota
-		"c8gn.48xlarge",  // ARM64 Nitro, 192 vCPUs in Standard quota (same family as c8gn.medium)
+	input := &ec2.DescribeInstanceTypeOfferingsInput{
+		LocationType: aws.String(locationType),
 	}
-
-	var lastErr error
-	for _, cand := range candidates {
-		_, err := ec2Client.ModifyInstanceAttribute(&ec2.ModifyInstanceAttributeInput{
-			InstanceId:   aws.String(instanceID),
-			InstanceType: &ec2.AttributeValue{Value: aws.String(cand)},
-		})
-		if err == nil {
-			t.Logf("Modified stopped NAT %s to unstartable ARM64 type %s", instanceID, cand)
-			return cand
+	if location != "" {
+		input.Filters = []*ec2.Filter{
+			{Name: aws.String("location"), Values: []*string{aws.String(location)}},
 		}
-		lastErr = err
-		t.Logf("Start-fallback blocker candidate %s rejected by ModifyInstanceAttribute: %v", cand, err)
-		var awsErr awserr.Error
-		if errors.As(err, &awsErr) && awsErr.Code() == "UnauthorizedOperation" {
+	}
+	offered := map[string]bool{}
+	err := c.DescribeInstanceTypeOfferingsPages(input, func(page *ec2.DescribeInstanceTypeOfferingsOutput, _ bool) bool {
+		for _, o := range page.InstanceTypeOfferings {
+			if name := aws.StringValue(o.InstanceType); name != "" {
+				offered[name] = true
+			}
+		}
+		return true
+	})
+	require.NoError(t, err, "DescribeInstanceTypeOfferings failed (%s=%s)", locationType, location)
+	return offered
+}
+
+func listCompatibleARM64NATTypes(t *testing.T, c *ec2.EC2) []arm64Candidate {
+	t.Helper()
+	var res []arm64Candidate
+	err := c.DescribeInstanceTypesPages(&ec2.DescribeInstanceTypesInput{
+		Filters: []*ec2.Filter{
+			{Name: aws.String("processor-info.supported-architecture"), Values: []*string{aws.String("arm64")}},
+			{Name: aws.String("bare-metal"), Values: []*string{aws.String("false")}},
+		},
+	}, func(page *ec2.DescribeInstanceTypesOutput, _ bool) bool {
+		for _, info := range page.InstanceTypes {
+			if !isCompatibleARM64NATResizeTarget(info) {
+				continue
+			}
+			res = append(res, arm64Candidate{
+				name:  aws.StringValue(info.InstanceType),
+				vcpus: aws.Int64Value(info.VCpuInfo.DefaultVCpus),
+			})
+		}
+		return true
+	})
+	require.NoError(t, err, "DescribeInstanceTypes failed")
+	sort.Slice(res, func(i, j int) bool {
+		if res[i].vcpus != res[j].vcpus {
+			return res[i].vcpus < res[j].vcpus
+		}
+		return res[i].name < res[j].name
+	})
+	return res
+}
+
+func isCompatibleARM64NATResizeTarget(info *ec2.InstanceTypeInfo) bool {
+	if info == nil || aws.BoolValue(info.BareMetal) || info.VCpuInfo == nil || aws.Int64Value(info.VCpuInfo.DefaultVCpus) <= 0 {
+		return false
+	}
+	if info.NetworkInfo == nil || aws.Int64Value(info.NetworkInfo.MaximumNetworkInterfaces) < 2 {
+		return false
+	}
+	ena := aws.StringValue(info.NetworkInfo.EnaSupport)
+	if ena != "required" && ena != "supported" {
+		return false
+	}
+	if info.EbsInfo == nil || aws.StringValue(info.EbsInfo.NvmeSupport) != "required" {
+		return false
+	}
+	hasHVM := false
+	for _, vt := range info.SupportedVirtualizationTypes {
+		if aws.StringValue(vt) == "hvm" {
+			hasHVM = true
 			break
 		}
 	}
-	require.NoError(t, lastErr, "failed to modify stopped NAT %s to any unstartable ARM64 blocker type", instanceID)
+	hasEBS := false
+	for _, rt := range info.SupportedRootDeviceTypes {
+		if aws.StringValue(rt) == "ebs" {
+			hasEBS = true
+			break
+		}
+	}
+	return hasHVM && hasEBS
+}
+
+// prepareUnstartableStoppedNAT resizes a stopped ARM64 NAT instance to a
+// verified unstartable ARM64 instance type that EC2 accepts via
+// ModifyInstanceAttribute (metadata-only) but rejects on StartInstances:
+//  1. Primary: an ARM64 Nitro VM type offered in the region but NOT in az
+//     (StartInstances fails with Unsupported; zero cost/quota risk).
+//  2. Backup: an ARM64 Nitro VM type in az whose vCPUs strictly exceed the
+//     account's live Service Quotas limit (StartInstances fails with
+//     VcpuLimitExceeded), only used when verified via servicequotas.
+func prepareUnstartableStoppedNAT(t *testing.T, sess *session.Session, ec2Client *ec2.EC2, instanceID, az string) string {
+	t.Helper()
+
+	regionOffered := listOfferedInstanceTypes(t, ec2Client, "region", "")
+	azOffered := listOfferedInstanceTypes(t, ec2Client, "availability-zone", az)
+	arm64Types := listCompatibleARM64NATTypes(t, ec2Client)
+
+	tryModify := func(cand arm64Candidate, reason string) (bool, bool) {
+		_, err := ec2Client.ModifyInstanceAttribute(&ec2.ModifyInstanceAttributeInput{
+			InstanceId:   aws.String(instanceID),
+			InstanceType: &ec2.AttributeValue{Value: aws.String(cand.name)},
+		})
+		if err != nil {
+			t.Logf("Start-fallback blocker candidate %s (%s) rejected by ModifyInstanceAttribute: %v", cand.name, reason, err)
+			var awsErr awserr.Error
+			if errors.As(err, &awsErr) && awsErr.Code() == "UnauthorizedOperation" {
+				require.NoError(t, err, "NatZeroIntTestRole lacks ec2:ModifyInstanceAttribute on %s", instanceID)
+				return false, true
+			}
+			return false, false
+		}
+		t.Logf("Modified stopped NAT %s to verified unstartable ARM64 type %s (%s)", instanceID, cand.name, reason)
+		return true, false
+	}
+
+	// Tier 1: ARM64 Nitro VM offered in the region, NOT offered in this AZ.
+	tried := 0
+	for _, cand := range arm64Types {
+		if !regionOffered[cand.name] || azOffered[cand.name] {
+			continue
+		}
+		tried++
+		ok, stop := tryModify(cand, fmt.Sprintf("not offered in %s", az))
+		if ok {
+			return cand.name
+		}
+		if stop || tried >= 20 {
+			break
+		}
+	}
+
+	// Tier 2: Quota-verified ARM64 Nitro VM in this AZ whose vCPU count
+	// strictly exceeds the account's On-Demand Service Quota.
+	sqClient := servicequotas.New(sess)
+	quotaChecks := []struct {
+		code     string
+		label    string
+		prefixes []string
+	}{
+		{
+			code:     "L-DB2E81BA",
+			label:    "On-Demand G/VT vCPU quota",
+			prefixes: []string{"g5g."},
+		},
+		{
+			code:     "L-1216C47A",
+			label:    "On-Demand Standard vCPU quota",
+			prefixes: []string{"c8g.", "c8gn.", "m8g.", "r8g.", "c7g.", "c7gn.", "m7g.", "r7g."},
+		},
+	}
+	for _, qc := range quotaChecks {
+		out, err := sqClient.GetServiceQuota(&servicequotas.GetServiceQuotaInput{
+			ServiceCode: aws.String("ec2"),
+			QuotaCode:   aws.String(qc.code),
+		})
+		if err != nil || out.Quota == nil || out.Quota.Value == nil {
+			t.Logf("Skipping %s (%s) check: %v", qc.label, qc.code, err)
+			continue
+		}
+		limit := aws.Float64Value(out.Quota.Value)
+		for _, cand := range arm64Types {
+			if !azOffered[cand.name] || float64(cand.vcpus) <= limit {
+				continue
+			}
+			matchedPrefix := false
+			for _, p := range qc.prefixes {
+				if strings.HasPrefix(cand.name, p) {
+					matchedPrefix = true
+					break
+				}
+			}
+			if !matchedPrefix {
+				continue
+			}
+			ok, stop := tryModify(cand, fmt.Sprintf("%d vCPUs > %s %.0f", cand.vcpus, qc.label, limit))
+			if ok {
+				return cand.name
+			}
+			if stop {
+				return ""
+			}
+		}
+	}
+
 	return ""
 }
 
